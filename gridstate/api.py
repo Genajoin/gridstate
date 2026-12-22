@@ -107,6 +107,17 @@ logger = logging.getLogger(__name__)
 
 
 Algorithm = Literal["wls", "ipm", "ipm_pd"]
+#: Iteration limit of a solve by algorithm when ``max_iterations`` is ``None``.
+#: ``ipm_pd``: weakly determined units need up to ~260 iterations with separate
+#: injection parts, with or without equality rows.
+DEFAULT_MAX_ITERATIONS: dict[str, int] = {"wls": 50, "ipm": 50, "ipm_pd": 300}
+
+
+def iteration_limit(algorithm: str, max_iterations: int | None) -> int:
+    """``max_iterations`` of a solve, ``None`` resolved by :data:`DEFAULT_MAX_ITERATIONS`."""
+    return DEFAULT_MAX_ITERATIONS[algorithm] if max_iterations is None else int(max_iterations)
+
+
 InitMode = Literal["flat", "results", "slack"]
 ZeroInjectionMode = Literal["aux_bus", "no_inj_bus", "zero_pwr_bus"]
 
@@ -117,7 +128,7 @@ def estimate(
     algorithm: Algorithm = "wls",
     init: InitMode = "flat",
     tolerance: float = 1e-6,
-    max_iterations: int = 50,
+    max_iterations: int | None = None,
     zero_injection: ZeroInjectionMode | None = None,
     huber_c: float = 1.5,
     huber_use_mad: bool = False,
@@ -171,7 +182,14 @@ def estimate(
             of the IPM start from the node table as usual. ``None`` (default):
             the start is defined by ``init`` alone.
         tolerance: stopping criterion on ``max|ΔE|``.
-        max_iterations: maximum number of Gauss-Newton iterations.
+        max_iterations: iteration limit of one solve. ``None`` (default) — the
+            default of the solver (:data:`DEFAULT_MAX_ITERATIONS`). ``"ipm_pd"``:
+            the whole solve; when a limit given here runs out, the solve stops
+            with ``solve_status="max_iter"`` and is not redone by the primal
+            IPM. ``"ipm"``: Newton iterations per barrier value. ``"wls"``:
+            Gauss-Newton iterations up to the first convergence; with
+            ``wls_node_box`` every change of the active boxes adds up to twice
+            the limit, seven times the limit in total.
         zero_injection: how to handle nodes without injection (not yet
             used — a placeholder for future use).
         reconcile_balance: close the nodal imbalance of the estimates with a final
@@ -372,7 +390,7 @@ def estimate(
             layout=layout,
             network_pu=network_pu,
             tolerance=tolerance,
-            max_iterations=max_iterations,
+            max_iterations=iteration_limit("wls", max_iterations),
             huber_c=huber_c,
             huber_use_mad=huber_use_mad,
             kkt_solver=kkt,
@@ -421,7 +439,12 @@ def estimate(
     message = (
         algo_message
         if algo_message
-        else ("" if success else f"Did not converge in {iterations}/{max_iterations} iterations")
+        else (
+            ""
+            if success
+            else f"Did not converge in {iterations} iterations "
+            f"(max_iterations={iteration_limit(algorithm, max_iterations)})"
+        )
     )
     if success_policy == "status" and not success:
         message = f"solve status {solve_status.value}: {message}"
@@ -1099,7 +1122,7 @@ def _run_ipm(
     e_init_base: np.ndarray,
     *,
     tolerance: float,
-    max_iterations: int,
+    max_iterations: int | None,
     huber_c: float = 0.0,
     huber_use_mad: bool = False,
     huber_skip_transformers: bool = True,
@@ -1315,9 +1338,7 @@ def _run_ipm(
             eq_tol=eq_tol,
             mu_init=1.0,
             step_tol=max(tolerance, 1e-4),
-            # Weakly determined units need up to ~260 iterations with separate
-            # injection parts, with or without equality rows.
-            max_iter=max(max_iterations, 300),
+            max_iter=iteration_limit("ipm_pd", max_iterations),
             tr_radius=0.5,
             huber_c=huber_c,
             huber_mask=huber_mask,
@@ -1341,7 +1362,9 @@ def _run_ipm(
             ),
         )
         pd_result = result
-        if result.solve_status is not SolveStatus.KKT:
+        # An iteration limit set by the caller is a stop, not a failure to redo.
+        limit_reached = max_iterations is not None and result.solve_status is SolveStatus.MAX_ITER
+        if result.solve_status is not SolveStatus.KKT and not limit_reached:
             # Safety net: on a weakly determined direction (e.g. an unmeasured
             # unit with a wide box) the primal-dual iteration can still crawl
             # past its limit. Measurement boxes have no primal counterpart.
@@ -1349,7 +1372,7 @@ def _run_ipm(
                 "ipm_pd did not converge (%s), falling back to the primal IPM", result.message
             )
             pd_message = result.message
-    if solver != "ipm_pd" or result.solve_status is not SolveStatus.KKT:
+    if solver != "ipm_pd" or (result.solve_status is not SolveStatus.KKT and not limit_reached):
         result = solve_ipm(
             x_init=x_init,
             residual_fn=residual_fn,
@@ -1359,7 +1382,7 @@ def _run_ipm(
             box_lo=setup.box_lo,
             box_hi=setup.box_hi,
             inner_tol=max(tolerance, 1e-4),
-            inner_max=max_iterations,
+            inner_max=iteration_limit("ipm", max_iterations),
             outer_max=20,
             mu_init=0.1,
             tr_radius=0.5,

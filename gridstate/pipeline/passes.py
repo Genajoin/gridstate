@@ -90,6 +90,13 @@ def _ipm_kwargs(cfg: PipelineConfig) -> dict:
     }
 
 
+def _max_iterations(cfg: PipelineConfig) -> int | None:
+    """Iteration limit passed to the solver; ``None`` — the solver default (``ipm_pd``)."""
+    if cfg.max_iterations is None and cfg.algorithm != "ipm_pd":
+        return 80
+    return cfg.max_iterations
+
+
 def _estimate_kwargs(cfg: PipelineConfig, *, init: str, **overrides: Any) -> dict[str, Any]:
     """Solver kwargs shared by every estimate/re-solve call in the pipeline.
 
@@ -102,7 +109,7 @@ def _estimate_kwargs(cfg: PipelineConfig, *, init: str, **overrides: Any) -> dic
         "algorithm": cfg.algorithm,
         "init": init,
         "tolerance": cfg.tolerance,
-        "max_iterations": cfg.max_iterations,
+        "max_iterations": _max_iterations(cfg),
         "huber_c": _effective_huber_c(cfg),
         "kkt_solver": cfg.kkt_solver,
         # Quality summary is computed once, on the final solution in run()
@@ -413,10 +420,11 @@ def _s_anti_overshoot(ctx: _Ctx) -> dict:
     def _resolve() -> SEResult:
         # Warm re-solve with extra iteration headroom (80 truncates → phantom
         # non-convergence). WLS tol=1e-4, IPM tol=1e-3: the tolerances the
-        # refinement was validated with.
+        # refinement was validated with. ipm_pd: the default limit is above
+        # that headroom, a configured one is kept.
         return _warm_resolve(
             ctx,
-            max_iterations=150,
+            max_iterations=_max_iterations(cfg) if cfg.algorithm == "ipm_pd" else 150,
             tolerance=1e-4 if cfg.algorithm == "wls" else 1e-3,
         )
 
