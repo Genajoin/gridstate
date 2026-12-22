@@ -514,14 +514,20 @@ class PipelineConfig:
         max=1.0,
         help="default региональной модели 1e-3.",
     )
-    max_iterations: int = _param(
-        80,
+    max_iterations: int | None = _param(
+        None,
         group=_G_EST,
         label="Макс. итераций",
         control="number",
         min=1,
         max=500,
-        help="default региональной модели 80.",
+        help="Iteration limit of one solve (the re-solve passes count their own). Unset "
+        "(default): 80 for wls and ipm, 300 for ipm_pd. A number applies to every method. "
+        "ipm_pd: the whole solve; when it runs out, the solve stops as not converged and is "
+        "not redone by the primal IPM. ipm: Newton iterations per barrier value. wls: up to "
+        "the first convergence; with wls_node_box every change of the active boxes adds up to "
+        "twice the limit (at most seven times the limit in total), so the reported count can "
+        "exceed it.",
     )
     implausible_v_ratio: float = _param(
         0.3,

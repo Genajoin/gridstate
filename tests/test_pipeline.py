@@ -190,7 +190,7 @@ def test_production_defaults():
     assert cfg.anti_overshoot is True
     assert cfg.anti_overshoot_ceiling == 1.15
     assert cfg.normalize_breakers is True
-    assert cfg.max_iterations == 80
+    assert cfg.max_iterations is None  # 80 for wls / ipm, 300 for ipm_pd
 
 
 def test_effective_huber_c_auto():

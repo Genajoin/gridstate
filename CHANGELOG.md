@@ -9,6 +9,24 @@ types of the merged pull requests; breaking and behavior-changing items are
 listed separately under "Breaking changes" and "Behavior changes". A release is
 cut by tagging the merged main commit; the version is derived from that tag.
 
+## Unreleased
+
+### Behavior changes
+
+- `max_iterations` holds for `ipm_pd`: a value below 300 used to be raised to
+  300 silently. A limit given by the caller now stops the solve with
+  `solve_status="max_iter"`, `success=False` and no re-solve by the primal IPM.
+  The default is `None` (`PipelineConfig.max_iterations`, `estimate`): the solver
+  default, unchanged for every algorithm (`ipm_pd` 300; `wls` / `ipm` 80 in the
+  pipeline, 50 in `estimate`). A configuration that sets `max_iterations`
+  explicitly together with `ipm_pd` gets the limit it asks for.
+
+### Fix
+
+- The message of a WLS solve that did not converge names the iteration count
+  and `max_iterations` separately: with node boxes the count can exceed the
+  limit, which applies to each change of the active boxes.
+
 ## v2.16.0 (2026-11-25)
 
 ### Feat
