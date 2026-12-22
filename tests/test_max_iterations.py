@@ -7,11 +7,16 @@ from typing import Any
 import pytest
 
 import gridstate.api as api
+from gridstate.algorithms.kkt_solver import resolve_backend
 from gridstate.algorithms.status import SolveStatus
 from gridstate.api import DEFAULT_MAX_ITERATIONS, estimate
 from gridstate.pipeline import PipelineConfig
 from gridstate.pipeline.passes import _estimate_kwargs
+from tests._golden import load_ieee_input
 from tests.test_boxed_balance import _build_net_with_transit
+
+
+BACKENDS = ["scipy"] + (["cholmod"] if resolve_backend("auto") == "cholmod" else [])
 
 
 def _solve(**kwargs: Any):
@@ -68,7 +73,17 @@ def test_pipeline_limit(algorithm: str, given: int | None, expected: int | None)
     assert _estimate_kwargs(cfg, init="flat")["max_iterations"] == expected
 
 
-def test_wls_message_names_the_count_and_the_limit() -> None:
-    res = _solve(algorithm="wls", max_iterations=1)
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_wls_message_names_the_count_and_the_limit(backend: str) -> None:
+    # An observable case: a singular gain matrix would stop the solve at iteration 0.
+    model = load_ieee_input("case14").model
+    res = estimate(
+        model,
+        algorithm="wls",
+        max_iterations=1,
+        kkt_solver=backend,
+        include_quality_summary=False,
+    )
     assert not res.success
+    assert res.solve_status is SolveStatus.MAX_ITER
     assert res.message.startswith("Did not converge in 1 iterations (max_iterations=1)")
