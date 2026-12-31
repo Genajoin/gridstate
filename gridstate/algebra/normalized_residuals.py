@@ -4,23 +4,19 @@ The single implementation shared by the quality summary and the bad-data
 (``rn_max``) test. Neither path forms an ``m × m`` matrix. ``diag(H G⁻¹ Hᵀ)``
 is computed by one of two methods:
 
-* ``"solve"``: triangular solves with every row of ``H`` — sparse
-  CHOLMOD with sparse right-hand sides; without cvxopt, a dense Cholesky factor
+* ``"solve"``: triangular solves with every row of ``H`` — the package's sparse
+  Cholesky factor (:mod:`gridstate.algebra.sparse_cholesky`), visiting only the
+  elimination-tree paths of the row; without numba, a dense Cholesky factor
   of ``G`` and a blocked triangular solve.
 * ``"selected_inversion"`` (default): a hybrid. First the entries of ``G⁻¹`` on the
   pattern of the sparse Cholesky factor ``L`` (Takahashi recurrence), then one
   quadratic form per row of ``H``. Every pair of states coupled by a row of
   ``H`` is an entry of ``G`` and so lies in the filled pattern of ``L``; no
-  per-row solve is needed. ``L`` is the CHOLMOD factor (the same symbolic and
-  numeric factorization as ``"solve"``); without cvxopt it is assembled from a
-  scipy SuperLU factorization with a symmetric ordering and diagonal pivots
-  (``G = L D Lᵀ``). Then the rows whose ratio ``Ω_ii / σ²_i`` from the selected
+  per-row solve is needed. Then the rows whose ratio ``Ω_ii / σ²_i`` from the selected
   inverse is below ``refine_below`` (:data:`SELINV_REFINE_BELOW` by default),
   and the rows whose ``Ω_ii`` is at or below the critical cut-off
-  (:data:`OMEGA_CUTOFF`), are recomputed by the ``"solve"`` path: per-row
-  solves on a CHOLMOD factorization identical to the first one (extracting the
-  factor consumes it, so ``G`` is factorized once more when any row needs a
-  solve), or the dense fallback of ``"solve"`` without cvxopt. The kernels need numba (the optional ``numba`` extra); without
+  (:data:`OMEGA_CUTOFF`), are recomputed by the ``"solve"`` path on the same
+  factor. The kernels need numba (the optional ``numba`` extra); without
   numba, with ``GRIDSTATE_NUMBA=0`` or when no usable factor is available,
   ``"solve"`` is used for every row.
 
@@ -47,18 +43,24 @@ callers can tell such measurements apart.
 
 from __future__ import annotations
 
-import contextlib
 import functools
 import logging
 import math
 import numbers
-import os
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
 
 import numpy as np
 from scipy.sparse import csc_matrix, csr_matrix
+
+from gridstate.algebra.sparse_cholesky import (
+    CholeskyKernels,
+    Factor,
+    analyse,
+    factorize,
+    factorize_shifted,
+    lower_with_diagonal,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -80,7 +82,7 @@ SELINV_REFINE_BELOW = 1e-2
 #: rankings (see :func:`near_critical_mask`).
 NEAR_CRITICAL_THRESHOLD = 1e-4
 
-#: Largest state count for which the no-cvxopt ``"solve"`` path forms a dense
+#: Largest state count for which the no-numba ``"solve"`` path forms a dense
 #: ``G`` (~70 MB); above it :func:`hgh_diag_splu` keeps ``G`` sparse.
 DENSE_MAX_STATES = 3000
 
@@ -235,10 +237,9 @@ def _hgh_diag(
             return hgh_diag_selinv(H_csr, sigma2, row_idx, refine_below=refine_below)
         except SelectedInversionUnavailableError as exc:
             logger.debug("r_N: selected inversion unavailable, per-row solves used (%s)", exc)
-    try:
-        return hgh_diag_cholmod(H_csr, sigma2, row_idx)
-    except ImportError:
+    if _cholesky_kernels() is None:
         return hgh_diag_dense(H_csr, sigma2, row_idx)
+    return hgh_diag_cholesky(H_csr, sigma2, row_idx)
 
 
 def _gain(H_csr: csr_matrix, sigma2: np.ndarray) -> csc_matrix:
@@ -248,142 +249,74 @@ def _gain(H_csr: csr_matrix, sigma2: np.ndarray) -> csc_matrix:
     return (H_csr.T @ diags(1.0 / sigma2) @ H_csr).tocsc()
 
 
-def _cholmod_lower(G: csc_matrix) -> Any:
-    """Lower triangle of ``G`` as a cvxopt sparse matrix (CHOLMOD input)."""
-    from cvxopt import spmatrix
-    from scipy.sparse import tril
+def _cholesky_kernels() -> CholeskyKernels | None:
+    """Compiled Cholesky kernels; ``None`` — numba missing or switched off."""
+    from gridstate.algorithms.kkt_solver import cholesky_kernels
 
-    lower = tril(G).tocoo()
-    return spmatrix(lower.data, lower.row.astype(np.int64), lower.col.astype(np.int64), G.shape)
+    return cholesky_kernels()
 
 
-@contextlib.contextmanager
-def _supernodal_cholmod() -> Iterator[Any]:
-    """``cvxopt.cholmod`` with a supernodal ``LLᵀ`` factorization (option restored)."""
-    from cvxopt import cholmod
-
-    saved = cholmod.options.get("supernodal")
-    cholmod.options["supernodal"] = 2
-    try:
-        yield cholmod
-    finally:
-        if saved is None:
-            cholmod.options.pop("supernodal", None)
-        else:
-            cholmod.options["supernodal"] = saved
-
-
-def hgh_diag_cholmod(
-    H_csr: csr_matrix, sigma2: np.ndarray, row_idx: np.ndarray, block: int = 16384
+def hgh_diag_cholesky(
+    H_csr: csr_matrix, sigma2: np.ndarray, row_idx: np.ndarray
 ) -> np.ndarray | None:
-    """``diag(H G⁻¹ Hᵀ)`` for ``row_idx`` via sparse CHOLMOD (cvxopt).
+    """``diag(H G⁻¹ Hᵀ)`` for ``row_idx`` via the sparse Cholesky factor.
 
-    ``G = P Lᵀ L Pᵀ`` (supernodal LLᵀ); ``hᵢᵀ G⁻¹ hᵢ = ‖L⁻¹ Pᵀ hᵢ‖²``. The
-    right-hand sides ``hᵢ`` stay sparse (``spsolve``), so the cost follows the
-    fill of ``L⁻¹ hᵢ`` rather than ``n_state × m``: an order of magnitude
-    faster than the dense triangular solve on large networks, and it does not
-    depend on the BLAS thread count.
+    ``P G Pᵀ = L Lᵀ``; ``hᵢᵀ G⁻¹ hᵢ = ‖L⁻¹ P hᵢ‖²``. The right-hand sides
+    ``hᵢ`` stay sparse, so the cost follows the fill of ``L⁻¹ P hᵢ`` rather than
+    ``n_state × m``.
 
     Raises:
-        ImportError: cvxopt is not installed.
+        ImportError: numba is missing or switched off.
 
     Returns:
         ``None`` when ``G`` is not positive definite.
     """
-    import cvxopt  # noqa: F401  (ImportError before assembling G)
-
-    G = _gain(H_csr, sigma2)
+    kernels = _cholesky_kernels()
+    if kernels is None:
+        raise ImportError("the sparse Cholesky factorization requires numba")
+    factor = _factor_gain(_gain(H_csr, sigma2), kernels)
+    if factor is None:
+        return None
     hgh = np.full(H_csr.shape[0], np.nan, dtype=np.float64)
-    with _supernodal_cholmod() as cholmod:
-        factorized = _cholmod_factorize(cholmod, G)
-        if factorized is None:
-            return None
-        _A, F = factorized
-        _cholmod_hgh_rows(cholmod, F, H_csr, row_idx, hgh, block)
+    factor.row_norms(H_csr, row_idx, hgh)
     return hgh
 
 
-def _cholmod_factorize(cholmod: Any, G: csc_matrix) -> tuple[Any, Any] | None:
-    """CHOLMOD factor of ``G``, of ``G + eps·diag(G)`` when ``G`` is not PD.
+def _factor_gain(G: csc_matrix, kernels: CholeskyKernels) -> Factor | None:
+    """Cholesky factor of ``G``, of ``G + eps·diag(G)`` when ``G`` is not PD.
 
     A gain whose diagonal spans many orders of magnitude (weights up to ~1e19
-    against unit ones) may break LLᵀ by rounding although it is positive
-    definite in exact arithmetic; a relative diagonal shift of
+    against unit ones) may break the factorization by rounding although it is
+    positive definite in exact arithmetic; a relative diagonal shift of
     :data:`~gridstate.algorithms.kkt_solver.REG_SHIFTS` (1e-14 first) then
     goes through and changes ``(H G⁻¹ Hᵀ)_ii`` far below the precision the
-    ranking needs. Returns ``(A, F)``: the factorized lower triangle (refactorize
-    ``A`` for a second identical factor) and its numeric factor; ``None`` when
-    ``G`` is not PD even with the largest shift.
+    ranking needs. ``None`` when ``G`` is not PD even with the largest shift.
     """
     from gridstate.algorithms.kkt_solver import REG_SHIFTS
 
-    A = _cholmod_lower(G)
-    F = _cholmod_numeric(cholmod, A, warn=False)
-    if F is not None:
-        return A, F
-    d = G.diagonal()
-    if d.size and np.all(d > 0.0):
-        from scipy.sparse import diags
-
-        for eps in REG_SHIFTS:
-            A = _cholmod_lower((G + diags(eps * d)).tocsc())
-            F = _cholmod_numeric(cholmod, A, warn=False)
-            if F is not None:
-                logger.warning(
-                    "r_N: G is not positive definite by rounding — factorized G + %g·diag(G)", eps
-                )
-                return A, F
-    logger.warning("r_N: G is not positive definite — r_N = inf")
-    return None
-
-
-def _cholmod_numeric(cholmod: Any, A: Any, *, warn: bool = True) -> Any | None:
-    """Symbolic and numeric CHOLMOD factorization; ``None`` — not positive definite."""
-    F = cholmod.symbolic(A, uplo="L")
+    ptr, row, values = lower_with_diagonal(G)
     try:
-        cholmod.numeric(A, F)
+        analysis = analyse(ptr, row, kernels)
     except ArithmeticError as exc:
-        if warn:
-            logger.warning("r_N: G is not positive definite — r_N = inf (%s)", exc)
+        logger.warning("r_N: G could not be factorized — r_N = inf (%s)", exc)
         return None
-    return F
-
-
-def _cholmod_hgh_rows(
-    cholmod: Any,
-    F: Any,
-    H_csr: csr_matrix,
-    row_idx: np.ndarray,
-    hgh: np.ndarray,
-    block: int = 16384,
-) -> None:
-    """Write ``‖L⁻¹ Pᵀ hᵢ‖²`` of the rows ``row_idx`` into ``hgh`` (CHOLMOD factor ``F``)."""
-    from cvxopt import spmatrix
-
-    HT = H_csr.T.tocsc()
-    for s in range(0, row_idx.size, block):
-        sel = row_idx[s : s + block]
-        rhs = HT[:, sel].tocoo()
-        B = spmatrix(
-            rhs.data,
-            rhs.row.astype(np.int64),
-            rhs.col.astype(np.int64),
-            (HT.shape[0], sel.size),
-        )
-        Y = cholmod.spsolve(F, cholmod.spsolve(F, B, sys=7), sys=4)  # L⁻¹ · Pᵀ · B
-        values = np.asarray(Y.V).ravel()
-        colptr = np.asarray(Y.CCS[0]).ravel()
-        sq = np.zeros(sel.size, dtype=np.float64)
-        filled = colptr[1:] > colptr[:-1]
-        if values.size:
-            sq[filled] = np.add.reduceat(values * values, colptr[:-1][filled])
-        hgh[sel] = sq
+    try:
+        return factorize(analysis, values, kernels)
+    except ArithmeticError:
+        pass
+    shifted = factorize_shifted(analysis, values, kernels, REG_SHIFTS)
+    if shifted is None:
+        logger.warning("r_N: G is not positive definite — r_N = inf")
+        return None
+    factor, eps = shifted
+    logger.warning("r_N: G is not positive definite by rounding — factorized G + %g·diag(G)", eps)
+    return factor
 
 
 def hgh_diag_dense(H_csr: csr_matrix, sigma2: np.ndarray, row_idx: np.ndarray) -> np.ndarray | None:
     """``diag(H G⁻¹ Hᵀ)`` for ``row_idx`` via dense Cholesky + blocked trsm.
 
-    Fallback without cvxopt. Returns ``None`` when ``G`` is singular. Above
+    Fallback without numba. Returns ``None`` when ``G`` is singular. Above
     :data:`DENSE_MAX_STATES` states ``G`` stays sparse (:func:`hgh_diag_splu`):
     a dense ``G`` of a 20k-node network alone takes ~14 GB.
     """
@@ -413,7 +346,7 @@ def hgh_diag_splu(
 ) -> np.ndarray | None:
     """``diag(H G⁻¹ Hᵀ)`` for ``row_idx`` via a sparse SuperLU factor of ``G``.
 
-    The large-network form of :func:`hgh_diag_dense` (no cvxopt): blocks of
+    The large-network form of :func:`hgh_diag_dense` (no numba): blocks of
     ``block`` rows are solved at once, so the memory is ``n_state × block``.
     Returns ``None`` when ``G`` is singular.
     """
@@ -464,12 +397,6 @@ class CholeskyFactor:
     @property
     def n(self) -> int:
         return int(self.colptr.size - 1)
-
-
-def _numba_switched_off() -> bool:
-    from gridstate.algorithms.kkt_solver import NUMBA_ENV
-
-    return os.environ.get(NUMBA_ENV, "1") == "0"
 
 
 @functools.lru_cache(maxsize=1)
@@ -581,113 +508,15 @@ def _selinv_hgh(
     return hgh
 
 
-def cholmod_factor(G: csc_matrix) -> CholeskyFactor | None:
-    """CHOLMOD factor of ``G`` (the factorization used by :func:`hgh_diag_cholmod`).
-
-    Raises:
-        ImportError: cvxopt is not installed.
-        SelectedInversionUnavailableError: the factor is not in the expected
-            form.
-
-    Returns:
-        ``None`` when ``G`` is not positive definite.
-    """
-    import cvxopt  # noqa: F401  (ImportError before factorizing)
-
-    with _supernodal_cholmod() as cholmod:
-        factorized = _cholmod_factorize(cholmod, G)
-        if factorized is None:
-            return None
-        return _factor_of_cholmod(cholmod, factorized[1], G.shape[0])
+def cholesky_factor(G: csc_matrix, kernels: CholeskyKernels) -> CholeskyFactor | None:
+    """The factor used by :func:`hgh_diag_cholesky`; ``None`` — ``G`` is not PD."""
+    factor = _factor_gain(G, kernels)
+    return None if factor is None else _as_cholesky_factor(factor)
 
 
-def _factor_of_cholmod(cholmod: Any, F: Any, n: int) -> CholeskyFactor:
-    """:class:`CholeskyFactor` of a numeric CHOLMOD factor ``F``.
-
-    ``cholmod.getfactor`` moves the numeric values out of ``F``: ``F`` is
-    left symbolic and cannot be used for solves afterwards.
-
-    Raises:
-        SelectedInversionUnavailableError: the factor is not in the expected
-            form.
-    """
-    from cvxopt import matrix
-
-    # x = P b: perm[k] is the state at position k of the factor ordering.
-    b = matrix(np.arange(n, dtype=np.float64))
-    cholmod.solve(F, b, sys=7)
-    perm = np.asarray(b, dtype=np.float64).ravel().astype(np.int64)
-    L = cholmod.getfactor(F)
-    colptr = np.asarray(L.CCS[0], dtype=np.int64).ravel()
-    rowind = np.asarray(L.CCS[1], dtype=np.int64).ravel()
-    lval = np.asarray(L.CCS[2], dtype=np.float64).ravel()
-    perm_inv = np.empty(n, dtype=np.int64)
-    perm_inv[perm] = np.arange(n, dtype=np.int64)
-    factor = _checked_factor(colptr, rowind, lval, perm_inv)
-    if factor is None:
-        raise SelectedInversionUnavailableError("CHOLMOD factor is not in the expected form")
-    return factor
-
-
-def superlu_factor(G: csc_matrix) -> CholeskyFactor:
-    """``L √D`` from a SuperLU ``G = L D Lᵀ`` (symmetric ordering, diagonal pivots).
-
-    The no-cvxopt source of the factor. ``SymmetricMode`` with a zero pivot
-    threshold keeps the pivots on the diagonal, so for a symmetric positive
-    definite ``G`` the row and column permutations coincide and
-    ``U = D Lᵀ``.
-
-    Raises:
-        SelectedInversionUnavailableError: the factorization failed or is not of
-            that form (e.g. ``G`` is not positive definite); the caller then
-            uses the dense path, which also decides about singularity.
-    """
-    from scipy.sparse.linalg import splu
-
-    try:
-        lu = splu(
-            G,
-            permc_spec="MMD_AT_PLUS_A",
-            diag_pivot_thresh=0.0,
-            options={"SymmetricMode": True},
-        )
-    except RuntimeError as exc:  # singular
-        raise SelectedInversionUnavailableError(f"SuperLU failed: {exc}") from exc
-    if not np.array_equal(lu.perm_r, lu.perm_c):
-        raise SelectedInversionUnavailableError("SuperLU chose off-diagonal pivots")
-    d = lu.U.diagonal()
-    if not np.all(d > 0.0) or not np.all(np.isfinite(d)):
-        raise SelectedInversionUnavailableError("G is not positive definite")
-    L = csc_matrix(lu.L)
-    L.sort_indices()
-    lval = L.data * np.repeat(np.sqrt(d), np.diff(L.indptr))
-    # Pr·G·Pc = L·U with Pc[i, perm_c[i]] = 1: state i sits at position perm_c[i].
-    factor = _checked_factor(
-        L.indptr.astype(np.int64),
-        L.indices.astype(np.int64),
-        np.ascontiguousarray(lval, dtype=np.float64),
-        np.asarray(lu.perm_c, dtype=np.int64),
-    )
-    if factor is None:
-        raise SelectedInversionUnavailableError("SuperLU factor is not in the expected form")
-    return factor
-
-
-def _checked_factor(
-    colptr: np.ndarray, rowind: np.ndarray, lval: np.ndarray, perm_inv: np.ndarray
-) -> CholeskyFactor | None:
-    """The factor when every column starts with its diagonal and rows ascend."""
-    n = colptr.size - 1
-    starts = colptr[:-1]
-    if colptr[-1] != rowind.size or np.any(np.diff(colptr) < 1):
-        return None
-    if not np.array_equal(rowind[starts], np.arange(n)):
-        return None
-    step = np.diff(rowind)
-    step[colptr[1:-1] - 1] = 1  # column boundaries
-    if np.any(step <= 0):
-        return None
-    return CholeskyFactor(colptr=colptr, rowind=rowind, lval=lval, perm_inv=perm_inv)
+def _as_cholesky_factor(factor: Factor) -> CholeskyFactor:
+    a = factor.analysis
+    return CholeskyFactor(colptr=a.l_ptr, rowind=a.l_row, lval=factor.l_val, perm_inv=a.perm_inv)
 
 
 def hgh_diag_selinv(
@@ -704,10 +533,8 @@ def hgh_diag_selinv(
     returned by :func:`_rows_to_refine` (ratio ``Ω_ii / σ²_i`` below
     ``refine_below``, ``Ω_ii`` at or below :data:`OMEGA_CUTOFF`, or a pair of
     states missing from the factor pattern because their entry of ``G``
-    cancelled to an exact zero) are then recomputed as :func:`hgh_diag_cholmod`
-    does, on an identical CHOLMOD factorization. Without cvxopt the factor is SuperLU's
-    (:func:`superlu_factor`) and the refined rows come from
-    :func:`hgh_diag_dense`, the ``"solve"`` path without cvxopt.
+    cancelled to an exact zero) are then recomputed as :func:`hgh_diag_cholesky`
+    does, on the same factor.
 
     Args:
         kernels: kernels to run; ``None`` — the numba-compiled ones.
@@ -723,57 +550,22 @@ def hgh_diag_selinv(
     Returns:
         ``None`` when ``G`` is not positive definite.
     """
+    chol = _cholesky_kernels()
+    if chol is None:
+        raise SelectedInversionUnavailableError("numba missing or switched off")
     if kernels is None:
-        if _numba_switched_off():
-            raise SelectedInversionUnavailableError("numba switched off")
         kernels = _load_selinv_kernels()
         if kernels is None:
             raise SelectedInversionUnavailableError("numba kernels unavailable")
-    G = _gain(H_csr, sigma2)
-    try:
-        import cvxopt  # noqa: F401
-    except ImportError:
-        return _hgh_selinv_superlu(G, H_csr, sigma2, row_idx, kernels, refine_below)
-    with _supernodal_cholmod() as cholmod:
-        factorized = _cholmod_factorize(cholmod, G)
-        if factorized is None:
-            return None
-        A, F = factorized
-        factor = _factor_of_cholmod(cholmod, F, G.shape[0])
-    hgh = _selinv_hgh(factor, H_csr, row_idx, kernels)
+    factor = _factor_gain(_gain(H_csr, sigma2), chol)
+    if factor is None:
+        return None
+    hgh = _selinv_hgh(_as_cholesky_factor(factor), H_csr, row_idx, kernels)
     if hgh is None:
         raise SelectedInversionUnavailableError("factor pattern is not closed under elimination")
     refine = _rows_to_refine(hgh, sigma2, row_idx, refine_below)
     if refine.size:
-        # Extracting the factor leaves F symbolic: factorize again, exactly as
-        # hgh_diag_cholmod does (a deterministic factorization, so the refined
-        # rows carry the "solve" values).
-        with _supernodal_cholmod() as cholmod:
-            F = _cholmod_numeric(cholmod, A)
-            if F is None:
-                return None
-            _cholmod_hgh_rows(cholmod, F, H_csr, refine, hgh)
-    return hgh
-
-
-def _hgh_selinv_superlu(
-    G: csc_matrix,
-    H_csr: csr_matrix,
-    sigma2: np.ndarray,
-    row_idx: np.ndarray,
-    kernels: SelinvKernels,
-    refine_below: float,
-) -> np.ndarray | None:
-    """:func:`hgh_diag_selinv` without cvxopt: SuperLU factor, dense refinement."""
-    hgh = _selinv_hgh(superlu_factor(G), H_csr, row_idx, kernels)
-    if hgh is None:
-        raise SelectedInversionUnavailableError("factor pattern is not closed under elimination")
-    refine = _rows_to_refine(hgh, sigma2, row_idx, refine_below)
-    if refine.size:
-        rest = hgh_diag_dense(H_csr, sigma2, refine)
-        if rest is None:
-            return None
-        hgh[refine] = rest[refine]
+        factor.row_norms(H_csr, refine, hgh)
     return hgh
 
 

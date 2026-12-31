@@ -16,7 +16,7 @@ from tests._golden import load_ieee_input
 from tests.test_boxed_balance import _build_net_with_transit
 
 
-BACKENDS = ["scipy"] + (["cholmod"] if resolve_backend("auto") == "cholmod" else [])
+BACKENDS = ["scipy"] + (["cholesky"] if resolve_backend("auto") == "cholesky" else [])
 
 
 def _solve(**kwargs: Any):

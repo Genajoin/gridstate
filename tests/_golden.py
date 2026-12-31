@@ -21,7 +21,7 @@ configuration:
 Snapshots of one input are stored as ``<input>.npz`` (arrays, keyed
 ``<config>/<array>``) plus ``<input>.json`` (scalars and events), with a
 ``manifest.json`` holding the environment (gridstate version, git sha,
-numpy/scipy/cvxopt versions, KKT backend), the configurations and input
+numpy/scipy/numba versions, KKT backend), the configurations and input
 fingerprints.
 
 Comparison has two modes: *strict* (``np.array_equal`` including NaN positions,
@@ -519,7 +519,7 @@ def environment() -> dict[str, Any]:
         "machine": platform.machine(),
         "numpy": np.__version__,
         "scipy": _dist_version("scipy"),
-        "cvxopt": _dist_version("cvxopt"),
+        "numba": _dist_version("numba"),
         "kkt_backend": resolve_backend("auto"),
         "omp_num_threads": os.environ.get("OMP_NUM_THREADS"),
         "openblas_num_threads": os.environ.get("OPENBLAS_NUM_THREADS"),
@@ -924,7 +924,7 @@ def compare(reference: GoldenSet, candidate: GoldenSet, tol: Tolerance) -> Compa
             changed = compare_values(spec, cur, Tolerance(strict=True))
             report.notes.append(f"config {cfg!r} definition changed: {'; '.join(changed[:5])}")
     env_ref, env_cand = reference.environment, candidate.environment
-    for key in ("gridstate", "git_sha", "numpy", "scipy", "cvxopt", "kkt_backend", "python"):
+    for key in ("gridstate", "git_sha", "numpy", "scipy", "numba", "kkt_backend", "python"):
         if env_ref.get(key) != env_cand.get(key):
             report.notes.append(f"environment {key}: {env_ref.get(key)} -> {env_cand.get(key)}")
     return report

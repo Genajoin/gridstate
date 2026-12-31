@@ -95,17 +95,17 @@ Runtime dependencies are just `numpy>=1.24` and `scipy>=1.10`. Python 3.11+.
 
 | Extra | Adds | Purpose |
 | --- | --- | --- |
-| `fast` | `cvxopt` | CHOLMOD (SuiteSparse) Newton solves with symbolic factorization reuse; without it the solver falls back to `scipy.sparse.linalg.spsolve` (`kkt_solver="auto"` picks the best available backend) |
-| `numba` | `numba` | IPM assembles `HᵀR⁻¹H` with a numba kernel on the fixed Jacobian pattern instead of scipy sparse products; enables the default `selected_inversion` method of the normalized residuals (without numba every residual is computed by a solve) |
+| `numba` | `numba` | the fast path of large models: Newton solves with the package's own sparse Cholesky factorization and a reused symbolic analysis (without it the solver falls back to `scipy.sparse.linalg.spsolve`; `kkt_solver="auto"` picks the best available backend), `HᵀR⁻¹H` assembled on the fixed Jacobian pattern, the default `selected_inversion` method of the normalized residuals |
+| `fast` | `numba` | alias of `numba` |
 | `test-models` | `pandapower` | regenerating the IEEE test fixtures with `tools/gen_ieee_fixtures.py`; not needed to run the tests |
 | `test`, `dev` | pytest, ruff, mypy, build tools, … | running and developing the package |
 | `build` | Cython and build tooling | the optional compiled distribution (`build_cython.py`) |
 
-`fast` and `numba` speed up large models without changing any result bit. Use
-them together: the numba kernel feeds the CHOLMOD backend.
+`numba` speeds up large models; the estimates agree with the scipy path within
+the solver tolerance.
 
 ```bash
-pip install "gridstate[fast,numba]"
+pip install "gridstate[numba]"
 ```
 
 Notes on the numba path:
@@ -358,7 +358,7 @@ python tools/golden.py compare --reference /tmp/golden-base --strict
 references to external programs, input formats or deployments).
 
 Continuous integration (lint, mypy, the 3.11, 3.12 and 3.14 test matrix with branch
-coverage, a CHOLMOD + numba job, and a build with a wheel smoke test) runs on
+coverage, a numba job, and a build with a wheel smoke test) runs on
 GitHub Actions; see [`.github/workflows/`](.github/workflows/).
 
 ## License

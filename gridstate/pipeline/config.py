@@ -556,10 +556,11 @@ class PipelineConfig:
         group=_G_EST,
         label="KKT-солвер",
         control="select",
-        choices=["auto", "cholmod", "scipy"],
-        help="Решатель Newton-систем: cholmod — CHOLMOD через cvxopt с реюзом "
-        "символьной факторизации (×8-11 на крупных моделях); scipy — spsolve "
-        "(прежнее поведение бит-в-бит); auto — cholmod при установленном cvxopt.",
+        choices=["auto", "cholesky", "scipy"],
+        help="Решатель Newton-систем: cholesky — собственное разреженное разложение "
+        "Холецкого с реюзом символьного анализа (×8-11 на крупных моделях), нужен "
+        "numba; scipy — spsolve; auto — cholesky при установленном numba. "
+        "cholmod — прежнее имя cholesky.",
     )
     huber_c: float | None = _param(
         None,
@@ -1300,6 +1301,8 @@ class PipelineConfig:
     # --- Validation ---
 
     def __post_init__(self) -> None:
+        if self.kkt_solver == "cholmod":  # the former name, still in saved configurations
+            object.__setattr__(self, "kkt_solver", "cholesky")
         self.validate()
 
     @classmethod

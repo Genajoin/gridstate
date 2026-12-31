@@ -39,7 +39,9 @@ x86-64 machine by recording the full matrix under:
 * the same environment twice, and with ``OMP_NUM_THREADS=1``: bit-identical;
 * CHOLMOD with Python 3.11 / numpy 1.26 / scipy 1.11 and Python 3.13 / latest
   numpy, scipy: bit-identical to the reference (CHOLMOD, Python 3.12);
-* scipy ``spsolve`` (no cvxopt) with Python 3.12 / latest numpy, scipy and
+* the own sparse Cholesky factorization (numba), Python 3.12: within the same
+  tolerance of the CHOLMOD reference;
+* scipy ``spsolve`` (no numba) with Python 3.12 / latest numpy, scipy and
   Python 3.10 / numpy 2.2 / scipy 1.15 (the CI matrix): largest deviation
   6e-8 relative (weakly determined IPM box variables), scalars and event
   payloads 1.4e-13 relative; nothing exceeds ``atol=1e-6``. The single

@@ -201,10 +201,10 @@ def estimate(
             physical node bounds (``load/gen_*_min/max``; transit → 0).
             Default ``False`` — the former behaviour (unconditional drain).
             See ``reconcile_node_balance(respect_bounds=...)``.
-        kkt_solver: solver of the Newton systems (``"auto"`` | ``"cholmod"`` |
+        kkt_solver: solver of the Newton systems (``"auto"`` | ``"cholesky"`` |
             ``"scipy"``, see ``gridstate.algorithms.kkt_solver``). ``auto``
-            uses CHOLMOD when cvxopt is installed (×8-11 on large
-            models), otherwise scipy spsolve (the former behaviour, bit for bit).
+            uses the package's sparse Cholesky factorization when numba is
+            installed (×8-11 on large models), otherwise scipy spsolve.
         huber_c: SHGM-IRLS tuning constant; 0 disables robust reweighting
             (see ``gridstate.algebra.estimators``).
         huber_use_mad: normalize SHGM residuals by the MAD scale.

@@ -9,40 +9,29 @@ do the symbolic analysis once and afterwards only a numeric
 refactorization — ``scipy.sparse.linalg.spsolve`` cannot do that (every
 call = full analysis + LU).
 
-The ``"cholmod"`` backend uses CHOLMOD from SuiteSparse via cvxopt
-(manylinux wheels, a light optional dependency): ``cholmod.symbolic`` on the
-pattern + ``cholmod.numeric`` per iteration, simplicial LDLᵀ mode
-(``options['supernodal']=0``): late IPM iterations are quasi-definite
-(barrier ~1e14 on the diagonal) and supernodal LLᵀ breaks down on them with a
-reused fill order. On a 16k-node production model (339 systems, n=16k,
-nnz=237k): 17.4 s spsolve → 1.2 s (×14). When LLᵀ breaks down even on a fresh
-analysis, the matrix is factorized once more with a tiny relative diagonal
-shift (:data:`REG_SHIFTS`) and the solution gets one step of iterative
-refinement against the unshifted matrix. On a 10k-node CIM model the diagonal
-spans 3e2..1e19 and LLᵀ fails on hundreds of systems while a shift of 1e-14 of
-the diagonal goes through; spsolve on those systems took ~75 % of the solve.
-Only a matrix that breaks down with the largest shift as well (loss of
-observability) goes to a single ``spsolve`` with a warning.
+The ``"cholesky"`` backend is the package's own sparse Cholesky factorization
+(:mod:`gridstate.algebra.sparse_cholesky`, numba kernels, the ``numba`` extra).
+Late IPM iterations are close to quasi-definite (barrier ~1e14 on the
+diagonal), and the factorization may break down on them by rounding. Such a
+matrix is factorized once more with a tiny relative diagonal shift
+(:data:`REG_SHIFTS`) and the solution gets one step of iterative refinement
+against the unshifted matrix. Only a matrix that breaks down with the largest
+shift as well (loss of observability) goes to a single ``spsolve`` with a
+warning.
 
-Pattern stabilisation pitfall: scipy prunes numerical zeros both in sparse
-matmul and in addition, so the pattern of G jitters by a few entries between
-iterations (236564..236569 nnz on that model), and projecting onto a superset
-by adding a zero pattern matrix falls apart (zero sums are pruned too). The fix is a pattern matrix with data
-``±PATTERN_EPS=1e-300``: the sum in the "holes" is non-zero (not pruned), and
-for real values of G (≫1e-280) the addition lies beyond the precision of
-double — the data is bit-for-bit the same.
+Pattern of ``G``: scipy prunes numerical zeros in a sparse product, so the
+pattern of an assembled ``G`` jitters by a few entries between iterations. The
+solver keeps the union of the patterns seen so far and stores explicit zeros
+in the holes; the analysis is repeated only when the union grows.
 
 Fixed-pattern Gram path (:meth:`KKTSolver.solve_normal`): within one solve the
 Jacobian keeps its sparsity pattern (``JacobianPattern``), so the pattern of
-``HᵀH`` is fixed as well. With the ``cholmod`` backend and numba installed
-(the ``numba`` extra), ``G = Hᵀ·diag(w)·H`` is assembled by a numba kernel
-straight into the sorted lower triangle of that pattern (CHOLMOD reads only
-the lower triangle), and the growing superset pattern above is emulated with
-a boolean mask, skipping scipy's sparse product, sums, sort and pattern
-comparison. The values handed to CHOLMOD, the pattern growth and therefore
-every symbolic/numeric factorization are bit-identical to the scipy path,
-which remains the fallback (no numba, ``GRIDSTATE_NUMBA=0``, a Jacobian whose
-pattern changes between calls, the ``scipy`` backend).
+``HᵀH`` is fixed as well. ``G = Hᵀ·diag(w)·H`` is then assembled by a numba
+kernel straight into the sorted lower triangle of that pattern, skipping
+scipy's sparse product and sort, and one analysis serves the whole solve. The
+values of ``G`` are bit-identical to the scipy product, which remains the
+fallback (a Jacobian whose pattern changes between calls, a disagreement of
+the kernel with scipy).
 """
 
 from __future__ import annotations
@@ -57,72 +46,77 @@ import numpy as np
 from scipy.sparse import csc_matrix, csr_matrix, diags, tril
 from scipy.sparse.linalg import factorized, spsolve
 
+from gridstate.algebra.sparse_cholesky import (
+    Analysis,
+    CholeskyKernels,
+    analyse,
+    factorize,
+    factorize_shifted,
+    load_kernels,
+    lower_with_diagonal,
+    values_on,
+)
 from gridstate.utils import scale_csr_rows
 
 
 logger = logging.getLogger(__name__)
 
-# Environment switch of the numba Gram path: "0" disables it (scipy path).
+# Environment switch of the numba kernels: "0" disables them (scipy path).
 NUMBA_ENV = "GRIDSTATE_NUMBA"
 
-# Value of the superset pattern matrix: not 0.0 (pruned on addition), but
-# well beyond the double precision of any real value of G.
-PATTERN_EPS = 1e-300
-
-# Relative diagonal shifts (``G + eps·diag(G)``) tried after LLᵀ fails on a
-# fresh analysis, before falling back to spsolve.
+# Relative diagonal shifts (``G + eps·diag(G)``) tried after the factorization
+# breaks down, before falling back to spsolve.
 REG_SHIFTS = (1e-14, 1e-12, 1e-10)
 
-
-def _cvxopt_available() -> bool:
-    try:
-        import cvxopt.cholmod  # noqa: F401
-    except ImportError:
-        return False
-    return True
-
-
-# System size from which a missing cvxopt is worth a warning.
+# System size from which a missing numba is worth a warning.
 LARGE_SYSTEM = 5000
 
 
+def cholesky_kernels() -> CholeskyKernels | None:
+    """Compiled kernels of the sparse Cholesky; ``None`` without a usable numba."""
+    if os.environ.get(NUMBA_ENV, "1") == "0":
+        return None
+    return load_kernels()
+
+
 @functools.cache
-def _warn_no_cvxopt() -> None:
-    """Once per process (the import is tried once): a large system without cvxopt."""
-    if _cvxopt_available():
+def _warn_slow_backend() -> None:
+    """Once per process: a large system without the Cholesky backend."""
+    if cholesky_kernels() is not None:
         return
     logger.warning(
-        "kkt_solver='auto': cvxopt is not installed — every Newton system goes to "
+        "kkt_solver='auto': numba is not available — every Newton system goes to "
         "spsolve and the normalized residuals to SuperLU; on networks of thousands "
-        "of nodes that is minutes instead of seconds (pip install gridstate[fast])"
+        "of nodes that is minutes instead of seconds (pip install gridstate[numba])"
     )
 
 
 def resolve_backend(backend: str) -> str:
-    """Resolve ``"auto"`` into a concrete backend depending on whether cvxopt is available.
+    """Resolve ``"auto"`` into a concrete backend depending on whether numba is available.
 
     Args:
-        backend: ``"auto"`` | ``"cholmod"`` | ``"scipy"``.
+        backend: ``"auto"`` | ``"cholesky"`` | ``"scipy"``; ``"cholmod"`` is the
+            former name of ``"cholesky"`` and is still accepted.
 
     Returns:
-        ``"cholmod"`` or ``"scipy"``.
+        ``"cholesky"`` or ``"scipy"``.
 
     Raises:
-        ImportError: an explicit ``"cholmod"`` request without cvxopt installed.
+        ImportError: an explicit ``"cholesky"`` request without a usable numba.
         ValueError: unknown backend name.
     """
     if backend == "scipy":
         return "scipy"
-    if backend == "cholmod":
-        if not _cvxopt_available():
+    if backend in ("cholesky", "cholmod"):
+        if cholesky_kernels() is None:
             raise ImportError(
-                "kkt_solver='cholmod' requires cvxopt (pip install cvxopt "
-                "or gridstate[fast]); use 'auto' for an automatic fallback"
+                f"kkt_solver={backend!r} requires numba (pip install gridstate[numba]) "
+                f"and {NUMBA_ENV} other than 0; use 'auto' for an automatic fallback"
             )
-        return "cholmod"
+        return "cholesky"
     if backend == "auto":
-        return "cholmod" if _cvxopt_available() else "scipy"
-    raise ValueError(f"unknown kkt_solver: {backend!r}; available: 'auto', 'cholmod', 'scipy'")
+        return "cholesky" if cholesky_kernels() is not None else "scipy"
+    raise ValueError(f"unknown kkt_solver: {backend!r}; available: 'auto', 'cholesky', 'scipy'")
 
 
 def gram_scipy(
@@ -280,30 +274,23 @@ class _GramPattern:
 
 
 class KKTSolver:
-    """Solver of ``G·d = rhs`` that reuses the symbolic factorization.
+    """Solver of ``G·d = rhs`` that reuses the symbolic analysis.
 
-    One instance lives for one iterative loop (solve_wls / solve_ipm):
-    it keeps the accumulating superset pattern and the CHOLMOD symbolic factor,
-    refactorizing only the values until the pattern grows.
+    One instance lives for one iterative loop (solve_wls / solve_ipm): it keeps
+    the analysis of the pattern and refactorizes only the values until the
+    pattern grows.
 
-    The ``"scipy"`` backend is the former behaviour (spsolve), bit for bit.
+    The ``"scipy"`` backend is spsolve on every system.
     """
 
     def __init__(self, backend: str = "auto") -> None:
         self.backend = resolve_backend(backend)
-        # superset pattern (csc with data=PATTERN_EPS), cvxopt matrix and
-        # symbolic factor; they live while the pattern is stable.
-        self._pattern: csc_matrix | None = None
-        self._A: Any = None
-        self._F: Any = None
-        # Fixed-pattern Gram path (solve_normal). _mode records which
-        # representation holds the superset pattern: None (nothing yet),
-        # "gram" (_seen mask over _gram's lower pattern; _A holds the lower
-        # triangle only) or "matrix" (_pattern, the scipy path). "matrix" is
-        # final for the solver's lifetime.
-        self._mode: str | None = None
+        self._kernels = cholesky_kernels() if self.backend == "cholesky" else None
+        # Union pattern of the assembled matrices (solve / the scipy product).
+        self._analysis: Analysis | None = None
+        # Fixed-pattern Gram path; given up for good once H changes its pattern.
         self._gram: _GramPattern | None = None
-        self._seen: np.ndarray | None = None
+        self._gram_off = False
 
     def solve_normal(
         self,
@@ -316,10 +303,9 @@ class KKTSolver:
     ) -> np.ndarray:
         """Solve ``(Hᵀ·diag(w)·H + diag(diag))·d = rhs``.
 
-        Bit-identical to ``solve(gram_scipy(H, w, diag, HtW), rhs)``. With
-        the ``cholmod`` backend and numba available the matrix is assembled
-        on the fixed pattern of ``H`` (see the module docstring). ``HtW`` —
-        the caller's ``scale_csr_rows(H, w).T``, reused by the scipy path.
+        The matrix is assembled on the fixed pattern of ``H`` when possible
+        (see the module docstring). ``HtW`` — the caller's
+        ``scale_csr_rows(H, w).T``, reused by the scipy path.
         """
         return self._factor_normal(H, w, diag, HtW, scipy_lu=False)(rhs)
 
@@ -334,14 +320,21 @@ class KKTSolver:
         """Factorize ``Hᵀ·diag(w)·H + diag(diag)`` once; return a solve for any rhs.
 
         For methods that solve several right-hand sides with one matrix
-        (predictor and corrector of a primal-dual IPM). The returned callable
-        is valid until the next factorization by this solver: the CHOLMOD
-        factor is updated in place. The matrix, the pattern bookkeeping and
-        the stability cascade are those of :meth:`solve_normal`; the
-        ``scipy`` backend keeps a SuperLU factor instead of calling
-        ``spsolve`` per rhs.
+        (predictor and corrector of a primal-dual IPM). The matrix and the
+        stability cascade are those of :meth:`solve_normal`; the ``scipy``
+        backend keeps a SuperLU factor instead of calling ``spsolve`` per rhs.
         """
         return self._factor_normal(H, w, diag, HtW, scipy_lu=True)
+
+    def solve(self, G: csc_matrix, rhs: np.ndarray) -> np.ndarray:
+        """Solve ``G·d = rhs``; G is an SPD csc matrix.
+
+        A factorization that breaks down is repeated on a fresh analysis of
+        ``G`` alone when the union pattern is wider than ``G`` (another ordering
+        rounds differently), then with a diagonal shift, and only then
+        replaced by ``spsolve`` (a truly singular G — loss of observability).
+        """
+        return self._factor(G, scipy_lu=False)(rhs)
 
     def _factor_normal(
         self, H: csr_matrix, w: np.ndarray, diag: np.ndarray | None, HtW: Any, *, scipy_lu: bool
@@ -350,226 +343,115 @@ class KKTSolver:
         kernel = _load_gram_kernel() if gram is not None else None
         if gram is None or kernel is None:
             return self._factor(gram_scipy(H, w, diag, HtW), scipy_lu=scipy_lu)
+        assert self._kernels is not None
         values = gram.assemble(kernel, H, w, diag)
-        # Same stability cascade as solve(): cached pattern, fresh pattern,
-        # then a one-off spsolve of the full matrix.
         try:
-            self._factor_gram_cholmod(gram, values)
-            return self._cholmod_solve
+            analysis = analyse(gram.g_ptr, gram.g_row, self._kernels)
         except ArithmeticError:
-            pass
+            return _spsolve_with(gram_scipy(H, w, diag, HtW))
         try:
-            self._seen = None
-            self._factor_gram_cholmod(gram, values)
-            return self._cholmod_solve
+            return factorize(analysis, values, self._kernels).solve
         except ArithmeticError:
-            return _regularized_or_spsolve(gram_scipy(H, w, diag, HtW))
+            return _regularized_or_spsolve(
+                analysis, values, gram_scipy(H, w, diag, HtW), self._kernels
+            )
 
     def _gram_pattern_for(self, H: Any) -> _GramPattern | None:
         """Fixed Gram structure for ``H`` when the numba path applies."""
-        if self.backend != "cholmod" or self._mode == "matrix":
+        if self.backend != "cholesky" or self._gram_off:
             return None
-        if self._mode == "gram":
-            assert self._gram is not None
-            if self._gram.matches(H):
-                return self._gram
-            self._gram_to_matrix_mode()
-            return None
-        if os.environ.get(NUMBA_ENV, "1") == "0" or not _canonical_csr(H):
-            return None
-        if _load_gram_kernel() is None:
-            return None
-        self._gram = _GramPattern(H)
-        self._mode = "gram"
+        if self._gram is None:
+            if not _canonical_csr(H) or _load_gram_kernel() is None:
+                return None
+            self._gram = _GramPattern(H)
+        elif not self._gram.matches(H):
+            self._gram = None
+            self._gram_off = True
         return self._gram
-
-    def _factor_gram_cholmod(self, gram: _GramPattern, values: np.ndarray) -> None:
-        """``_factor_cholmod`` on lower-triangle values of the fixed pattern.
-
-        ``_seen`` is the lower triangle of the superset pattern the scipy path
-        accumulates: positions nonzero at least once since the last reset.
-        Seen positions get ``+PATTERN_EPS`` exactly as ``G + _pattern`` does.
-        """
-        from cvxopt import cholmod, matrix, spmatrix
-
-        nonzero = values != 0
-        seen = self._seen
-        if seen is None:
-            mask = nonzero
-            data = values[mask]
-            changed = True
-        else:
-            changed = bool(np.any(nonzero & ~seen))
-            mask = seen | nonzero if changed else seen
-            data = np.where(seen, values + PATTERN_EPS, values)[mask]
-        if changed:
-            self._seen = mask
-            self._A = spmatrix(data, gram.g_row[mask], gram.g_col[mask], gram.shape)
-            self._F = cholmod.symbolic(self._A)
-        else:
-            self._A.V = matrix(data)
-        cholmod.numeric(self._A, self._F)
-
-    def _cholmod_solve(self, rhs: np.ndarray) -> np.ndarray:
-        """Solve with the current numeric CHOLMOD factor."""
-        from cvxopt import cholmod, matrix
-
-        b = matrix(np.asarray(rhs, dtype=np.float64))
-        cholmod.solve(self._F, b)
-        return np.asarray(b, dtype=np.float64).ravel()
-
-    def _gram_to_matrix_mode(self) -> None:
-        """Hand the accumulated superset pattern over to the scipy path.
-
-        The lower triangle carries over exactly; the upper one is mirrored
-        from it. CHOLMOD reads only the lower triangle, so the upper part of
-        ``_pattern`` can at most trigger an extra symbolic analysis of an
-        unchanged lower pattern, which yields the same factorization.
-        """
-        gram, seen = self._gram, self._seen
-        self._mode = "matrix"
-        self._gram = None
-        self._seen = None
-        self._pattern = None
-        self._A = None
-        self._F = None
-        if gram is None or seen is None:
-            return
-        from cvxopt import cholmod, spmatrix
-
-        rows, cols = gram.g_row[seen], gram.g_col[seen]
-        off = rows != cols
-        r = np.concatenate([rows, cols[off]])
-        c = np.concatenate([cols, rows[off]])
-        pat = csc_matrix((np.full(r.size, PATTERN_EPS), (r, c)), shape=gram.shape)
-        pat.sort_indices()
-        coo = pat.tocoo()
-        self._pattern = pat
-        self._A = spmatrix(coo.data, coo.row.astype(np.int64), coo.col.astype(np.int64), pat.shape)
-        self._F = cholmod.symbolic(self._A)
-
-    def solve(self, G: csc_matrix, rhs: np.ndarray) -> np.ndarray:
-        """Solve ``G·d = rhs``; G is an SPD csc matrix.
-
-        Stability cascade of the cholmod backend: late IPM iterations give
-        quasi-definite G (barrier ~1e14 on the diagonal, rcond down to 1e-24),
-        on which LLᵀ with a reused fill-order (AMD from an early matrix of the
-        pattern) may break down into not-PD even though a fresh analysis of the current
-        matrix succeeds. Hence: (1) retry with a pattern reset — the fresh
-        ``symbolic`` lives on for the following systems of the tail of the
-        μ schedule; (2) only then a single ``spsolve`` fallback
-        (a truly singular G — loss of observability).
-
-        Simplicial LDLᵀ (``options['supernodal']=0``) was REJECTED as a cure:
-        the diagonal D without pivoting is noisy on the same quasi-definite
-        systems, and IPM on a large model stalled (it=4 instead of 9 with a
-        failure-free factorisation).
-        """
-        return self._factor(G, scipy_lu=False)(rhs)
 
     def _factor(self, G: csc_matrix, *, scipy_lu: bool) -> Callable[[np.ndarray], np.ndarray]:
         """Factorize ``G`` (see :meth:`solve`); return the solve for a rhs."""
-        if self.backend == "scipy":
+        if self._kernels is None:
             if G.shape[0] >= LARGE_SYSTEM:
-                _warn_no_cvxopt()
+                _warn_slow_backend()
             return factorized(G.tocsc()) if scipy_lu else _spsolve_with(G)
-        if self._mode == "gram":
-            self._gram_to_matrix_mode()
-        self._mode = "matrix"
+        G = G.tocsc()
         try:
-            self._factor_cholmod(G)
-            return self._cholmod_solve
+            analysis, values = self._on_union_pattern(G)
+        except ArithmeticError:
+            return _spsolve_with(G)
+        try:
+            return factorize(analysis, values, self._kernels).solve
         except ArithmeticError:
             pass
-        try:
-            self._pattern = None  # retry: fresh symbolic from the current G
-            self._factor_cholmod(G)
-            return self._cholmod_solve
-        except ArithmeticError:
-            return _regularized_or_spsolve(G)
-
-    def _factor_cholmod(self, G: csc_matrix) -> None:
-        from cvxopt import cholmod, matrix, spmatrix
-
-        if self._pattern is None:
-            P = G.copy()
-            P.sort_indices()
-            changed = True
-        else:
-            P = G + self._pattern
-            # IMPORTANT: scipy does not guarantee that the indices of the result of an
-            # addition are sorted — and the V-update below puts P.data into the cvxopt matrix,
-            # which stores its data in canonical CSC order. Without sort_indices()
-            # the values are scattered past their positions (a garbage matrix,
-            # a cascade of not-PD). We sort BEFORE comparing with the pattern.
-            P.sort_indices()
-            changed = (
-                P.nnz != self._pattern.nnz
-                or not np.array_equal(P.indices, self._pattern.indices)
-                or not np.array_equal(P.indptr, self._pattern.indptr)
-            )
-        if changed:
-            pat = P.copy()
-            pat.data = np.full_like(pat.data, PATTERN_EPS)
-            self._pattern = pat
-            coo = P.tocoo()
-            self._A = spmatrix(
-                coo.data,
-                coo.row.astype(np.int64),
-                coo.col.astype(np.int64),
-                P.shape,
-            )
-            self._F = cholmod.symbolic(self._A)
-        else:
-            # The order of data in cvxopt CSC matches scipy canonical csc.
-            self._A.V = matrix(P.data)
-        cholmod.numeric(self._A, self._F)
-
-
-def _regularized_or_spsolve(G: Any) -> Callable[[np.ndarray], np.ndarray]:
-    """Solve for a G on which LLᵀ broke down even on a fresh analysis.
-
-    Tries ``G + eps·diag(G)`` for ``eps`` in :data:`REG_SHIFTS` with its own
-    one-off CHOLMOD factor (the solver's cached factor and pattern are left
-    alone), then refines the solution once against ``G`` itself. A matrix
-    that is not PD with the largest shift either (or has a non-positive
-    diagonal) goes to ``spsolve``.
-    """
-    from cvxopt import cholmod, matrix, spmatrix
-
-    G = csc_matrix(G)
-    d = G.diagonal()
-    if d.size and np.all(d > 0):
-        for eps in REG_SHIFTS:
-            coo = (G + diags(eps * d)).tocoo()
-            A = spmatrix(coo.data, coo.row.astype(np.int64), coo.col.astype(np.int64), G.shape)
+        ptr, row, own = lower_with_diagonal(G)
+        if not analysis.is_for(ptr, row):
             try:
-                F = cholmod.symbolic(A)
-                cholmod.numeric(A, F)
+                analysis, values = analyse(ptr, row, self._kernels), own
+                self._analysis = analysis  # lives on for the following systems
+                return factorize(analysis, values, self._kernels).solve
             except ArithmeticError:
-                continue
-            logger.debug("kkt cholmod: not PD — solved with a diagonal shift of %g", eps)
+                pass
+        return _regularized_or_spsolve(analysis, values, G, self._kernels)
 
-            def _solve(rhs: np.ndarray, F: Any = F) -> np.ndarray:
-                def _apply(b: np.ndarray) -> np.ndarray:
-                    m = matrix(np.asarray(b, dtype=np.float64))
-                    cholmod.solve(F, m)
-                    return np.asarray(m, dtype=np.float64).ravel()
+    def _on_union_pattern(self, G: csc_matrix) -> tuple[Analysis, np.ndarray]:
+        """Analysis of the union pattern and the values of ``G`` on it."""
+        assert self._kernels is not None
+        known = self._analysis
+        if known is not None:
+            values = values_on(known, G, self._kernels)
+            if values is not None:
+                return known, values
+        ptr, row, values = lower_with_diagonal(G)
+        n = ptr.size - 1
+        if known is not None and known.n == n:
+            keys = _entry_keys(ptr, row)
+            union = np.union1d(_entry_keys(known.indptr, known.indices), keys)
+            wide = np.zeros(union.size)
+            wide[np.searchsorted(union, keys)] = values
+            ptr = np.searchsorted(union, np.arange(n + 1, dtype=np.int64) * n).astype(np.int64)
+            row, values = union % n, wide
+        self._analysis = analyse(ptr, row, self._kernels)
+        return self._analysis, values
 
-                rhs = np.asarray(rhs, dtype=np.float64).ravel()
-                x = _apply(rhs)
-                refined: np.ndarray = x + _apply(rhs - np.asarray(G @ x, dtype=np.float64))
-                return refined
 
-            return _solve
-    logger.warning(
-        "kkt cholmod: matrix is not PD even on a fresh analysis — falling back to spsolve"
-    )
-    return _spsolve_with(G)
+def _entry_keys(ptr: np.ndarray, row: np.ndarray) -> np.ndarray:
+    """``column·n + row`` of every entry; ascending for a sorted CSC pattern."""
+    n = ptr.size - 1
+    keys: np.ndarray = np.repeat(np.arange(n, dtype=np.int64), np.diff(ptr)) * n + row
+    return keys
+
+
+def _regularized_or_spsolve(
+    analysis: Analysis, values: np.ndarray, G: Any, kernels: CholeskyKernels
+) -> Callable[[np.ndarray], np.ndarray]:
+    """Solve for a G on which the factorization broke down.
+
+    Factorizes ``G + eps·diag(G)`` for the first ``eps`` of :data:`REG_SHIFTS`
+    that goes through, then refines the solution once against ``G`` itself. A
+    matrix that is not positive definite with the largest shift either (or has
+    a non-positive diagonal) goes to ``spsolve``.
+    """
+    shifted = factorize_shifted(analysis, values, kernels, REG_SHIFTS)
+    if shifted is None:
+        logger.warning(
+            "kkt cholesky: matrix is not PD even with a diagonal shift — falling back to spsolve"
+        )
+        return _spsolve_with(G)
+    factor, eps = shifted
+    logger.debug("kkt cholesky: not PD — solved with a diagonal shift of %g", eps)
+
+    def _solve(rhs: np.ndarray) -> np.ndarray:
+        b = np.asarray(rhs, dtype=np.float64).ravel()
+        x = factor.solve(b)
+        refined: np.ndarray = x + factor.solve(b - np.asarray(G @ x, dtype=np.float64).ravel())
+        return refined
+
+    return _solve
 
 
 def _spsolve_with(G: csc_matrix) -> Callable[[np.ndarray], np.ndarray]:
-    """``rhs → spsolve(G, rhs)`` (the former single-solve path, bit for bit)."""
+    """``rhs → spsolve(G, rhs)``."""
 
     def _solve(rhs: np.ndarray) -> np.ndarray:
         return np.asarray(spsolve(G, rhs), dtype=np.float64).ravel()
@@ -579,9 +461,9 @@ def _spsolve_with(G: csc_matrix) -> Callable[[np.ndarray], np.ndarray]:
 
 __all__ = [
     "NUMBA_ENV",
-    "PATTERN_EPS",
     "REG_SHIFTS",
     "KKTSolver",
+    "cholesky_kernels",
     "gram_scipy",
     "numba_gram_available",
     "resolve_backend",
