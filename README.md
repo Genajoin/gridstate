@@ -72,7 +72,7 @@ What the library provides:
   matrix of cases and configurations, so refactoring and performance changes
   can be proven result-identical.
 
-The test suite runs on Python 3.10–3.12 in continuous integration and needs
+The test suite runs on Python 3.11, 3.12 and 3.14 in continuous integration and needs
 only `numpy` and `scipy`; the optional extras are exercised by a dedicated job.
 
 ## Installation
@@ -89,7 +89,7 @@ source .venv/bin/activate
 pip install -e ".[dev,test]"
 ```
 
-Runtime dependencies are just `numpy>=1.24` and `scipy>=1.10`. Python 3.10+.
+Runtime dependencies are just `numpy>=1.24` and `scipy>=1.10`. Python 3.11+.
 
 ### Extras
 
@@ -357,7 +357,7 @@ python tools/golden.py compare --reference /tmp/golden-base --strict
 `tests/test_neutral_wording.py` keeps the library text self-contained (no
 references to external programs, input formats or deployments).
 
-Continuous integration (lint, mypy, the 3.10–3.12 test matrix with branch
+Continuous integration (lint, mypy, the 3.11, 3.12 and 3.14 test matrix with branch
 coverage, a CHOLMOD + numba job, and a build with a wheel smoke test) runs on
 GitHub Actions; see [`.github/workflows/`](.github/workflows/).
 

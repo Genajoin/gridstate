@@ -1,0 +1,40 @@
+name: Python next
+
+# Nightly run on the next Python version: not a merge gate, no wheels. It fails
+# on broken tests and on deprecated calls in our own code, so that the next
+# version can be adopted without surprises.
+on:
+  schedule:
+    - cron: "17 1 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (Python 3.15)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # setuptools_scm needs full history + tags for the version
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.15"
+      # cvxopt has no wheel for this version yet: it is built from source
+      # against the system SuiteSparse and BLAS.
+      - run: sudo apt-get update && sudo apt-get install -y libsuitesparse-dev liblapack-dev libblas-dev
+      - run: pip install -e ".[test,fast,numba]"
+      - run: python -W error::SyntaxWarning -W error::DeprecationWarning -m compileall -q -f gridstate
+      - name: Run tests
+        shell: bash  # explicit shell = -eo pipefail, so a pytest failure is not masked by tee
+        run: >-
+          pytest tests/ -W default::DeprecationWarning -W default::PendingDeprecationWarning
+          -W default::FutureWarning | tee pytest.log
+      - name: No deprecated calls in our code
+        run: |
+          if grep -E "(gridstate|tests)/[^:]*\.py:[0-9]+: (Pending)?(Deprecation|Future)Warning" pytest.log | sort -u; then
+            echo "::error::deprecated calls in our code"
+            exit 1
+          fi

@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=45", "setuptools_scm[toml]>=6.2"]
+requires = ["setuptools>=77", "setuptools_scm[toml]>=6.2"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,8 +7,8 @@ name = "gridstate"
 dynamic = ["version"]
 description = "Power system State Estimation: pure-Python WLS/IPM on numpy/scipy, input via a versioned file contract (npz)."
 readme = "README.md"
-requires-python = ">=3.10"
-license = {text = "MIT"}
+requires-python = ">=3.11"
+license = "MIT"
 authors = [
     {name = "Evgeny Istomin", email = "gena@alpisto.eu"},
 ]
@@ -22,11 +22,10 @@ keywords = [
 classifiers = [
     "Development Status :: 2 - Pre-Alpha",
     "Intended Audience :: Science/Research",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering",
     "Topic :: Scientific/Engineering :: Physics",
 ]
@@ -73,7 +72,7 @@ test = [
 build = [
     "cython>=3.0",
     "numpy>=1.24",
-    "setuptools>=45",
+    "setuptools>=77",
     "setuptools_scm[toml]>=6.2",
     "build>=0.10.0",
     "wheel",
@@ -109,7 +108,7 @@ version_scheme = "release-branch-semver"
 local_scheme = "no-local-version"
 
 [tool.mypy]
-python_version = "3.10"
+python_version = "3.11"
 warn_return_any = true
 warn_unused_configs = true
 disallow_untyped_defs = true
@@ -130,7 +129,7 @@ ignore_missing_imports = true
 
 [tool.ruff]
 line-length = 100
-target-version = "py310"
+target-version = "py311"
 exclude = [
     "gridstate/_version.py",
 ]
@@ -152,6 +151,7 @@ ignore = [
     "N803",    # uppercase math arguments (V, G, dVm, dVa)
     "N806",    # matrices conventionally uppercase (H, G, R, Y)
     "N815",    # power system-style attributes (rank_H in IRMatrix)
+    "UP042",   # StrEnum would change str() of the public (str, Enum) codes
 ]
 
 [tool.ruff.lint.isort]
