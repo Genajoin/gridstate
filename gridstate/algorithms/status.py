@@ -3,9 +3,8 @@
 Both solvers (:func:`gridstate.algorithms.wls.solve_wls` and
 :func:`gridstate.algorithms.ipm.solve_ipm`) report *why* they stopped with one
 :class:`SolveStatus`, next to their legacy ``success`` flag. The legacy flag is
-not comparable between the solvers: WLS reports success once the applied step
-is below the tolerance (also when the trust region collapsed and forced the
-step down), IPM once the barrier schedule ran to its end (also when no inner
+not comparable between the solvers: WLS reports success once the undamped
+Gauss-Newton step is below the tolerance, IPM once the barrier schedule ran to its end (also when no inner
 Newton solve converged). :func:`success_from_status` gives the uniform rule;
 ``estimate(..., success_policy="status")`` applies it to ``SEResult.success``.
 """
@@ -30,11 +29,10 @@ class SolveStatus(str, Enum):
             threshold (typical on real models: the gradient is in units of
             ``1/σ²``). Without box variables the schedule is a single ``μ = 0``
             stage.
-        TR_COLLAPSED: WLS only. The step-length test passed only because the
-            trust region / Levenberg-Marquardt safeguard shrank the step below
-            the tolerance; the undamped Gauss-Newton step is still larger, so
-            stationarity is not verified. The final step was accepted without
-            the ratio test and may have increased the objective.
+        TR_COLLAPSED: no longer returned, kept for stored results. WLS up to
+            2.18 stopped on a step shortened by the safeguard and reported it
+            as a success; now it goes on and ends with ``KKT``, ``MAX_ITER``
+            or ``STALLED``.
         MAX_ITER: the iteration budget ran out (WLS: ``max_iterations``; IPM:
             ``outer_max``, or ``inner_max`` at the final ``μ``).
         STALLED: no acceptable step could be found (WLS: every attempt of an
@@ -72,9 +70,8 @@ def success_from_status(status: SolveStatus) -> bool:
     """Uniform convergence rule: stationarity verified at the final iterate.
 
     ``KKT`` and ``MU_SCHEDULE_DONE`` (the inner Newton converged at the final
-    barrier parameter) count as converged; ``TR_COLLAPSED`` does not — the
-    step was shrunk below the tolerance by the safeguard, not by the
-    problem — and neither do the budget, stall and failure statuses.
+    barrier parameter) count as converged; the budget, stall and failure
+    statuses do not.
     """
     return SolveStatus(status) in CONVERGED_STATUSES
 

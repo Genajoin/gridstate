@@ -1,4 +1,4 @@
-"""SE on the standard IEEE models (case14 / case30 / case118): pandapower fixtures.
+"""SE on the standard IEEE models (case14 / case30 / case39 / case118): pandapower fixtures.
 
 A regression on the standard public test networks. The fixtures
 (``tests/test_data/ieee/caseNN.npz``) are built by ``tools/gen_ieee_fixtures.py``
@@ -42,7 +42,7 @@ _TOL_DELTA_DEG = 1.0
 # Upper tail probability of the chi-square bound on the WLS objective.
 _CHI2_ALPHA = 1e-3
 
-_CASES = ["case14", "case30", "case118"]
+_CASES = ["case14", "case30", "case39", "case118"]
 
 
 def _solve_and_compare(
@@ -108,7 +108,7 @@ def test_ieee_case_se_matches_powerflow(case: str) -> None:
 
 # Cases where the whole-vector trust region clips IPM steps (a box variable
 # has to travel more than tr_radius); on case30 it never triggers.
-_TR_CLIPPED = {"case14": True, "case30": False, "case118": True}
+_TR_CLIPPED = {"case14": True, "case30": False, "case39": True, "case118": True}
 
 
 @pytest.mark.parametrize("case", _CASES)
