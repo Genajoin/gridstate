@@ -1301,6 +1301,8 @@ class PipelineConfig:
     # --- Validation ---
 
     def __post_init__(self) -> None:
+        if self.kkt_solver == "cholmod":  # the former name, still in saved configurations
+            object.__setattr__(self, "kkt_solver", "cholesky")
         self.validate()
 
     @classmethod

@@ -7,9 +7,11 @@ import pytest
 from scipy.sparse import random as sparse_random
 
 from gridstate.algebra.normalized_residuals import hgh_diag_cholesky, hgh_diag_dense
+from gridstate.algorithms.kkt_solver import cholesky_kernels
 
 
-pytest.importorskip("numba")
+if cholesky_kernels() is None:
+    pytest.skip("numba is not installed or off", allow_module_level=True)
 
 
 @pytest.mark.parametrize("seed", [0, 1])

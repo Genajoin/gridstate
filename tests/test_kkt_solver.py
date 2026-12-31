@@ -196,3 +196,11 @@ class TestSolverIntegration:
             np.testing.assert_allclose(
                 results["cholesky"].delta_rad, results["scipy"].delta_rad, rtol=1e-6, atol=1e-8
             )
+
+
+def test_pipeline_config_accepts_the_former_backend_name() -> None:
+    from gridstate.pipeline import PipelineConfig
+
+    assert PipelineConfig(kkt_solver="cholmod").kkt_solver == "cholesky"
+    with pytest.raises(ValueError, match="kkt_solver"):
+        PipelineConfig(kkt_solver="cvxopt")
