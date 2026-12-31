@@ -9,7 +9,7 @@ types of the merged pull requests; breaking and behavior-changing items are
 listed separately under "Breaking changes" and "Behavior changes". A release is
 cut by tagging the merged main commit; the version is derived from that tag.
 
-## Unreleased
+## v2.18.0 (2026-12-31)
 
 ### Behavior changes
 
@@ -22,6 +22,16 @@ cut by tagging the merged main commit; the version is derived from that tag.
   `resolve_backend` returns `"cholesky"`.
 - `GRIDSTATE_NUMBA=0` switches off all numba kernels, the factorization
   included: `kkt_solver="auto"` then uses scipy.
+
+### Fix
+
+- WLS no longer stays on the low-voltage root (#149). When the solved state has
+  a node below `implausible_v_ratio`, WLS solves again with the low nodes lifted
+  to the voltage of their neighbours — in the initial guess if it had such
+  nodes, then in the first solution — and keeps the new solution when it
+  converged, is plausible and fits the data no worse; the message says so and
+  `iterations` counts all solves. Otherwise the run is reported as implausible,
+  as before. A solve without such nodes is unchanged.
 
 ### Perf
 
