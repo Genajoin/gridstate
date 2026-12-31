@@ -22,10 +22,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.15"
-      # cvxopt has no wheel for this version yet: it is built from source
-      # against the system SuiteSparse and BLAS.
-      - run: sudo apt-get update && sudo apt-get install -y libsuitesparse-dev liblapack-dev libblas-dev
-      - run: pip install -e ".[test,fast,numba]"
+      - run: pip install -e ".[test,numba]"
       - run: python -W error::SyntaxWarning -W error::DeprecationWarning -m compileall -q -f gridstate
       - name: Run tests
         shell: bash  # explicit shell = -eo pipefail, so a pytest failure is not masked by tee

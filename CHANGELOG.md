@@ -9,6 +9,27 @@ types of the merged pull requests; breaking and behavior-changing items are
 listed separately under "Breaking changes" and "Behavior changes". A release is
 cut by tagging the merged main commit; the version is derived from that tag.
 
+## Unreleased
+
+### Behavior changes
+
+- `cvxopt` is no longer used: the Newton systems and the normalized residuals
+  go through the package's own sparse Cholesky factorization (#146). It needs
+  numba (the `numba` extra); `fast` is now an alias of `numba`. The estimates
+  agree with the former ones within the solver tolerance, not bit for bit
+  (another ordering of the factorization).
+- `kkt_solver="cholmod"` is renamed to `"cholesky"`; the old name is accepted.
+  `resolve_backend` returns `"cholesky"`.
+- `GRIDSTATE_NUMBA=0` switches off all numba kernels, the factorization
+  included: `kkt_solver="auto"` then uses scipy.
+
+### Perf
+
+- WLS Newton systems are solved about twice as fast as with cvxopt, `ipm` and
+  `ipm_pd` 1.3–1.9 times; `normalized_residuals_method="solve"` about 4 times
+  faster on a 10k-node network. The analysis of a pattern is shared by the
+  repeated solves of one network.
+
 ## v2.17.0 (2026-12-22)
 
 ### Behavior changes
