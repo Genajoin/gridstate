@@ -9,6 +9,23 @@ types of the merged pull requests; breaking and behavior-changing items are
 listed separately under "Breaking changes" and "Behavior changes". A release is
 cut by tagging the merged main commit; the version is derived from that tag.
 
+## v2.19.0 (2026-12-31)
+
+### Behavior changes
+
+- WLS reports convergence only when the undamped Gauss-Newton step is below the
+  tolerance (#151). Runs that ended with `success=True` and
+  `solve_status="tr_collapsed"` now go on and end with `kkt`, or with `max_iter` /
+  `stalled` and `success=False`. `tr_collapsed` is no longer returned;
+  `SolveStatus.TR_COLLAPSED` stays for stored results.
+
+### Fix
+
+- WLS no longer stops far from the minimum on a step that is short only because of
+  the damping or the trust region (#151). With node boxes the same test started
+  the active set too early and left rows pinned away from the solution. On IEEE
+  case39 with exact measurements the angles were 7-8 degrees off.
+
 ## v2.18.0 (2026-12-31)
 
 ### Behavior changes
