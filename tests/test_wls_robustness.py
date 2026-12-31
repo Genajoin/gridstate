@@ -278,12 +278,10 @@ def test_rejected_step_recovers_through_the_damped_step(case14_problem, monkeypa
     assert np.isfinite(res.objective)
 
 
-def test_force_accepted_tiny_step_after_rejections_reports_success(
-    case14_problem, monkeypatch
-) -> None:
-    """Current behaviour, see issue #57: after a chain of rejections the radius drops
-    below ``tolerance``; the next (tiny) step is force-accepted without the ratio
-    test and the run reports ``success=True`` although that step increased J.
+def test_tiny_step_after_rejections_is_not_convergence(case14_problem, monkeypatch) -> None:
+    """After a chain of rejections the radius drops below ``tolerance`` (issue #57). The
+    tiny step it leaves goes through the ratio test like any other, so the run ends
+    without success and J never increases.
 
     The rejections are genuine: the iterate reaches a region where a voltage
     magnitude state is negative, where ``h`` (|V|) and its Jacobian disagree, so
@@ -295,16 +293,15 @@ def test_force_accepted_tiny_step_after_rejections_reports_success(
     res = _run(case14_problem, z, tolerance=1e-6, max_iterations=50)
     monkeypatch.undo()
 
-    assert res.success  # #57: reported as converged
-    assert res.solve_status is SolveStatus.TR_COLLAPSED  # ... but the status tells
+    assert not res.success
+    assert res.solve_status is SolveStatus.STALLED
     assert res.iterations < 50
     # The last iteration made several attempts with a shrinking radius (rejections).
     last = spy.calls[-1]
     assert last["lam_floor"] > 0.0
     assert last["tr"] < 1e-6
-    # J before the last accepted iteration vs after it.
     before = _run(case14_problem, z, tolerance=1e-6, max_iterations=res.iterations - 1)
-    assert res.objective > before.objective  # #57: the accepted step increased J
+    assert res.objective <= before.objective
 
 
 def test_trust_region_collapse_reports_failure(case14_problem, monkeypatch) -> None:
@@ -429,25 +426,16 @@ def test_non_finite_objective_stops_with_failure() -> None:
     assert not np.isfinite(res.objective)
 
 
-def test_max_step_below_tolerance_reports_convergence_after_one_step() -> None:
-    """Current behaviour (related to issue #57): with ``max_step <= tolerance`` the
-    very first step is clamped below the tolerance and force-accepted, so the run
-    reports ``success=True`` after one iteration although the state has barely
-    moved from the flat start and is far from the minimum."""
+def test_max_step_below_tolerance_is_not_convergence() -> None:
+    """With ``max_step <= tolerance`` every step is clamped below the tolerance, but the
+    undamped one stays long: the run spends its iterations and reports no success."""
     m = _observed_two_bus(30.0, 10.0)
     pu, layout, ybus, yf, yt, z, r_matrix, idx = _setup(m)
     e0 = flat_start(layout)
-    reference = solve_wls(e0, z, r_matrix, ybus, yf, yt, idx, layout, pu, tolerance=1e-10)
-    assert reference.success
-    assert reference.solve_status is SolveStatus.KKT
-
     res = solve_wls(e0, z, r_matrix, ybus, yf, yt, idx, layout, pu, tolerance=1e-6, max_step=1e-7)
-    assert res.success
-    assert res.solve_status is SolveStatus.TR_COLLAPSED
-    assert res.iterations == 1
-    assert np.max(np.abs(res.x - e0)) == pytest.approx(1e-7)
-    assert np.max(np.abs(reference.x - e0)) > 1e-3
-    assert res.objective > 100.0 * reference.objective
+    assert not res.success
+    assert res.solve_status is SolveStatus.MAX_ITER
+    assert res.iterations == 50
 
 
 def test_input_shape_checks() -> None:

@@ -31,14 +31,17 @@ Step strategy:
        with inconsistent measurements the minimum of J lies away from the
        true state.
 
-Stop: ``max|ΔE| ≤ tolerance`` or exceeding ``max_iterations``.
+Stop: ``max|ΔE| ≤ tolerance`` of the undamped Gauss-Newton step or exceeding
+``max_iterations``. A step that is short only because of the damping or the
+trust region is an ordinary step: it goes through the ratio test and the
+iterations continue.
 
 Subtleties:
     - σ² < 1e-10 is regularized to avoid overflow of R⁻¹.
     - On the first iteration the derivatives of the branch currents are singular (flat start);
       they are zeroed automatically through zero rows of H.
-    - Force-accepting tiny steps (``|d|∞ ≤ tolerance``) protects against
-      false rejects caused by floating-point noise in ``ared``.
+    - Force-accepting tiny steps (undamped ``|d|∞ ≤ tolerance``) protects
+      against false rejects caused by floating-point noise in ``ared``.
 """
 
 from __future__ import annotations
@@ -83,9 +86,7 @@ class WLSResult:
         iterations: accepted Gauss-Newton iterations.
         objective: ``r^T R^-1 r`` at the last iterate (NaN for empty ``z``).
         solve_status: why the solver stopped (:class:`SolveStatus`):
-            ``KKT``, ``TR_COLLAPSED``, ``MAX_ITER``, ``STALLED``,
-            ``DIVERGED`` or ``ERROR``. ``success`` keeps the legacy rule
-            (``True`` for both ``KKT`` and ``TR_COLLAPSED``).
+            ``KKT``, ``MAX_ITER``, ``STALLED``, ``DIVERGED`` or ``ERROR``.
         box_stats: node box counters (``node_box`` given):
             ``rows``, ``stage``, ``active``, ``activated``, ``released``;
             ``None`` without boxes.
@@ -136,7 +137,7 @@ def _gauss_newton_step_inf(
 ) -> float:
     """``|d|∞`` of the undamped, unclipped Gauss-Newton step ``G·d = rhs``.
 
-    Diagnostic for the termination status only (the step is not applied);
+    The measure of convergence when the applied step was damped or clipped;
     ``inf`` when the system cannot be solved.
     """
     d = _solve_damped(G, rhs, diag_G, 0.0, solver)
@@ -427,12 +428,8 @@ def solve_wls(
     cur_it = 0
     current_error = float("inf")
     diverged = False
-    # Diagnostics for the termination status only (they never feed back into
-    # the iteration): the reason of an early stop, and whether the last
-    # accepted step was the plain Gauss-Newton step (λ = 0, not clipped by the
-    # trust region).
+    # The reason of an early stop, for the termination status.
     stop_status: SolveStatus | None = None
-    last_step_plain_gn = False
 
     # Node boxes: the bound rows join after the unconstrained solve converged
     # (see gridstate.algorithms.wls_box), or from the start with the set of a
@@ -520,6 +517,7 @@ def solve_wls(
         r_trial = r_cur
         obj_trial = objective
         h_box_trial = h_box_cur
+        full_step: float | None = None  # undamped step of this iteration, solved on demand
         for inner in range(inner_max):
             tr_attempt = tr_radius
             d_E, step_inf, lam_used, solve_ok = _solve_in_trust_region(
@@ -530,7 +528,7 @@ def solve_wls(
                 lam,
                 solver,
             )
-            last_step_plain_gn = lam_used == 0.0 and step_inf < tr_attempt
+            undamped = lam_used == 0.0 and step_inf < tr_attempt
             if not solve_ok:
                 # The linear system could not be solved (singular G, NaN in the result)
                 # — this is not a "zero step" but an iteration failure. We mark
@@ -543,10 +541,18 @@ def solve_wls(
                 diverged = True
                 stop_status = SolveStatus.ERROR
                 break
+            # A short step means convergence only when the undamped one is short
+            # too: damping and the trust region shorten a step at any distance
+            # from the minimum.
+            step_error = step_inf
+            if not undamped and step_inf <= stop_tol:
+                if full_step is None:
+                    full_step = _gauss_newton_step_inf(G, rhs, diag_G, solver)
+                step_error = max(step_inf, full_step)
             if step_inf < 1e-15:
-                # The step vanished — we converged (rhs ≈ 0), or the TR collapsed.
+                # The step vanished: rhs ≈ 0, or the damping has suppressed it.
                 accepted = True
-                applied_step = 0.0
+                applied_step = step_error
                 E_trial = E
                 obj_trial = objective
                 h_trial = h_cur
@@ -582,13 +588,13 @@ def solve_wls(
             Gd = G @ d_E
             pred_red = 2.0 * float(rhs @ d_E) - float(d_E @ Gd)
             ared = objective - obj_trial
-            applied_step = step_inf
+            applied_step = step_error
             at_boundary = step_inf >= 0.9 * tr_radius
 
             # Force-accept tiny steps: numerical noise in J can give
             # a falsely negative ared, and the ratio test becomes useless.
-            # If the step is already no larger than tolerance, we have effectively converged.
-            if step_inf <= tolerance:
+            # If the undamped step is already no larger than tolerance, we have effectively converged.
+            if step_error <= tolerance:
                 accepted = True
                 lam = max(0.0, lam * lam_shrink) if lam > 1e-12 else 0.0
                 logger.debug(
@@ -707,11 +713,7 @@ def solve_wls(
     if stop_status is not None:
         solve_status = stop_status
     elif success:
-        solve_status = (
-            SolveStatus.KKT
-            if last_step_plain_gn or _gauss_newton_step_inf(G, rhs, diag_G, solver) <= tolerance
-            else SolveStatus.TR_COLLAPSED
-        )
+        solve_status = SolveStatus.KKT
     else:
         solve_status = SolveStatus.MAX_ITER
     if success:

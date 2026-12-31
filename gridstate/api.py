@@ -238,9 +238,8 @@ def estimate(
             of ``worst_residuals``. ``0`` reports none and ranks every
             finite ``r_N``.
         success_policy: how ``SEResult.success`` is derived. ``"legacy"``
-            (default) — the solver's own flag (WLS: step below the tolerance,
-            also when the trust region collapsed; IPM: the barrier schedule
-            ran through). ``"status"`` — from ``SEResult.solve_status`` via
+            (default) — the solver's own flag (WLS: undamped step below the
+            tolerance; IPM: the barrier schedule ran through). ``"status"`` — from ``SEResult.solve_status`` via
             :func:`gridstate.algorithms.status.success_from_status`
             (``kkt`` or ``mu_schedule_done`` only). ``solve_status`` and
             ``objective_wls`` are reported under both policies.

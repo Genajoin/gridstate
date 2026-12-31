@@ -190,7 +190,7 @@ print(out.convergence_status, out.success)
 
 `out.success` is the solver's own flag by default. Both solvers also report a
 common termination status, `SEResult.solve_status` (`kkt`, `mu_schedule_done`,
-`tr_collapsed`, `max_iter`, `stalled`, `diverged`, `error`; also in the stats of
+`max_iter`, `stalled`, `diverged`, `error`; also in the stats of
 the `estimate` step and of every re-solve), and `SEResult.objective_wls`, the
 plain WLS objective of the measurements at the final state, which is
 comparable between WLS and IPM. `PipelineConfig(success_policy="status")`

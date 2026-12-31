@@ -119,23 +119,22 @@ def test_wls_iteration_budget_is_max_iter(case14) -> None:
     assert res.solve_status is SolveStatus.MAX_ITER
 
 
-def test_wls_trust_region_collapse_with_gross_errors(case14) -> None:
-    """Issue #57: a chain of rejections drives the radius below the tolerance and
-    the J-increasing tiny step is force-accepted. Legacy success stays True,
-    the status tells it apart from a stationary point."""
+def test_wls_trust_region_collapse_is_not_success(case14) -> None:
+    """Issue #57: a chain of rejections drives the radius below the tolerance. The tiny
+    step left by it is not convergence, and a step that increases J is not taken."""
     z = _gross(case14["z"], seed=0)
     res = _wls(case14, z, tolerance=1e-6, max_iterations=50)
-    assert res.success  # legacy flag unchanged
-    assert res.solve_status is SolveStatus.TR_COLLAPSED
+    assert not res.success
+    assert res.solve_status is SolveStatus.STALLED
     before = _wls(case14, z, tolerance=1e-6, max_iterations=res.iterations - 1)
-    assert res.objective > before.objective
+    assert res.objective <= before.objective
 
 
-def test_wls_max_step_below_tolerance_is_tr_collapsed(case14) -> None:
-    """The first step is clamped below the tolerance and force-accepted."""
+def test_wls_max_step_below_tolerance_is_not_convergence(case14) -> None:
+    """Every step is clamped below the tolerance; the undamped one stays long."""
     res = _wls(case14, case14["z"], tolerance=1e-6, max_step=1e-7)
-    assert res.success and res.iterations == 1
-    assert res.solve_status is SolveStatus.TR_COLLAPSED
+    assert not res.success
+    assert res.solve_status is SolveStatus.MAX_ITER
 
 
 def test_wls_lambda_limit_is_stalled(case14) -> None:

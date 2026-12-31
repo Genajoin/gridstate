@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """Generator of SE test fixtures on the standard IEEE models (via pandapower).
 
-For each model (``case14`` / ``case30`` / ``case118`` from ``pandapower.networks``):
+For each model (``case14`` / ``case30`` / ``case39`` / ``case118`` from ``pandapower.networks``):
 
 1. solves the power flow (``pp.runpp``, with angles);
 2. builds a ``SEInput`` via :func:`gridstate.adapters.from_pandapower`;
@@ -168,7 +168,12 @@ def generate_case(name: str, ctor: Any) -> None:
 def main() -> None:
     import pandapower.networks as nw
 
-    cases = [("case14", nw.case14), ("case30", nw.case30), ("case118", nw.case118)]
+    cases = [
+        ("case14", nw.case14),
+        ("case30", nw.case30),
+        ("case39", nw.case39),
+        ("case118", nw.case118),
+    ]
     for name, ctor in cases:
         generate_case(name, ctor)
     print(f"Done: fixtures in {_OUT_DIR}")

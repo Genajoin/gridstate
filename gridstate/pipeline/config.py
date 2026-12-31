@@ -579,8 +579,8 @@ class PipelineConfig:
         control="select",
         choices=["legacy", "status"],
         help="How the solve is judged converged (gates the post-solve passes and the "
-        "re-solve revert). legacy — the solver's own flag: WLS step below the tolerance "
-        "(also when the trust region collapsed), IPM barrier schedule run through. "
+        "re-solve revert). legacy — the solver's own flag: WLS undamped step "
+        "below the tolerance, IPM barrier schedule run through. "
         "status — from the solver-independent status: kkt or mu_schedule_done only.",
     )
     quality_summary: bool = _toggle(
