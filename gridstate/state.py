@@ -305,6 +305,39 @@ def tap_consistent_voltages(network_pu: NetworkPU) -> np.ndarray:
     return np.exp(log_v)
 
 
+def lifted_voltages(
+    v: np.ndarray, delta: np.ndarray, network_pu: NetworkPU, below: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """``(V, δ)`` with the nodes below ``below`` p.u. moved to their plausible neighbours.
+
+    Going outwards from the nodes at or above ``below``, a low node takes the
+    voltage of the neighbour it is reached from, scaled by the ratio of their
+    :func:`tap_consistent_voltages`, and that neighbour's angle. A low node that
+    no plausible node reaches gets its tap-consistent voltage and keeps its angle.
+    """
+    v_new = np.array(v, dtype=np.float64)
+    delta_new = np.array(delta, dtype=np.float64)
+    pending = ~(np.isfinite(v_new) & (v_new >= below))
+    if not np.any(pending):
+        return v_new, delta_new
+    flat = tap_consistent_voltages(network_pu)
+    f = np.asarray(network_pu.from_idx, dtype=np.int64)
+    t = np.asarray(network_pu.to_idx, dtype=np.int64)
+    src, dst = np.concatenate([f, t]), np.concatenate([t, f])
+    while True:
+        reach = np.flatnonzero(~pending[src] & pending[dst])
+        if not reach.size:
+            break
+        nodes, first = np.unique(dst[reach], return_index=True)
+        near = src[reach[first]]
+        v_new[nodes] = v_new[near] * flat[nodes] / flat[near]
+        delta_new[nodes] = delta_new[near]
+        pending[nodes] = False
+    v_new[pending] = flat[pending]
+    delta_new[pending & ~np.isfinite(delta_new)] = 0.0
+    return v_new, delta_new
+
+
 def unpack_full(
     e: np.ndarray,
     layout: StateLayout,

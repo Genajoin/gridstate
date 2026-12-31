@@ -7,6 +7,7 @@ to the corresponding implementation in ``gridstate/algorithms/``.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -28,7 +29,7 @@ from gridstate.algorithms.status import (
     SuccessPolicy,
     success_from_status,
 )
-from gridstate.algorithms.wls import solve_wls
+from gridstate.algorithms.wls import WLSResult, solve_wls
 from gridstate.algorithms.wls_box import BoxWarmStart, node_injection_boxes, voltage_boxes
 from gridstate.ipm_hints import has_dominant_limiter, ipm_convergence_hints
 from gridstate.post_processing import (
@@ -57,6 +58,7 @@ from gridstate.state import (
     StateLayout,
     flat_start,
     flat_start_with_box,
+    lifted_voltages,
     pack,
     tap_consistent_voltages,
     unpack,
@@ -119,6 +121,10 @@ def iteration_limit(algorithm: str, max_iterations: int | None) -> int:
 
 
 InitMode = Literal["flat", "results", "slack"]
+
+# Nodes below this V/Vnom are lifted for the second solve of WLS that leaves the
+# low-voltage root: the neighbours of a collapsed node are dragged down as well.
+LIFT_BELOW_V_RATIO = 0.7
 ZeroInjectionMode = Literal["aux_bus", "no_inj_bus", "zero_pwr_bus"]
 
 
@@ -242,8 +248,11 @@ def estimate(
             node is not a usable estimate whatever the solver reports (e.g. the
             low-voltage root at a node whose V is barely observable):
             ``success`` becomes ``False``, the message names the nodes and a
-            WARNING lists hints (:mod:`gridstate.solution_hints`). ``0``
-            disables the check. A WLS solve that does not converge logs its
+            WARNING lists hints (:mod:`gridstate.solution_hints`). WLS first
+            tries to leave such a root: it solves again (at most twice) with the
+            low nodes started at the voltage of their neighbours and keeps
+            that solution when it is plausible and fits the data no worse.
+            ``0`` disables the check and the extra solves. A WLS solve that does not converge logs its
             largest normalized residuals.
         merge_breakers_z_ohm_per_kv: ``ipm`` / ``ipm_pd`` only. Nodes joined
             by active branches with ``|r + jx| ≤ value · Vnom`` Ohm (``Vnom``
@@ -379,26 +388,40 @@ def estimate(
                 model.nodes.to_numpy(), network_pu, base_mva=network_pu.base_mva
             ).concat(voltage_boxes(*_voltage_box_pu(model, network_pu, VoltageGuard())))
         box_s2 = float(wls_node_box_variance_mw) / network_pu.base_mva**2
-        wls_res = solve_wls(
+
+        def _solve(start: np.ndarray) -> WLSResult:
+            return solve_wls(
+                e_init=start,
+                z=z,
+                r_matrix=r_matrix,
+                ybus=ybus,
+                yf=yf,
+                yt=yt,
+                meas_index=meas_index,
+                layout=layout,
+                network_pu=network_pu,
+                tolerance=tolerance,
+                max_iterations=iteration_limit("wls", max_iterations),
+                huber_c=huber_c,
+                huber_use_mad=huber_use_mad,
+                kkt_solver=kkt,
+                node_box=node_box,
+                box_sigma2_schedule=(box_s2 * 1e4, box_s2 * 1e2, box_s2),
+                box_tol=0.01 / network_pu.base_mva,
+                box_round_tolerance=100.0 * tolerance,
+                box_warm_start=wls_node_box_warm_start,
+            )
+
+        wls_res, algo_message = _leave_low_voltage_root(
+            _solve(e_init),
+            _solve,
             e_init=e_init,
-            z=z,
-            r_matrix=r_matrix,
-            ybus=ybus,
-            yf=yf,
-            yt=yt,
-            meas_index=meas_index,
             layout=layout,
             network_pu=network_pu,
-            tolerance=tolerance,
-            max_iterations=iteration_limit("wls", max_iterations),
-            huber_c=huber_c,
-            huber_use_mad=huber_use_mad,
-            kkt_solver=kkt,
-            node_box=node_box,
-            box_sigma2_schedule=(box_s2 * 1e4, box_s2 * 1e2, box_s2),
-            box_tol=0.01 / network_pu.base_mva,
-            box_round_tolerance=100.0 * tolerance,
-            box_warm_start=wls_node_box_warm_start,
+            implausible_v_ratio=implausible_v_ratio,
+            data_objective=lambda v, d: _wls_objective(
+                z, r_matrix, ybus, yf, yt, meas_index, layout, network_pu, v, d
+            ),
         )
         box_warm_start = wls_res.box_warm_start
         e_final = wls_res.x
@@ -408,13 +431,13 @@ def estimate(
 
         # 6. Unpack the state and write it back into the model
         delta, v_pu = unpack(e_final, layout)
-        algo_message = ""
         if wls_res.box_stats is not None:
             bs = wls_res.box_stats
-            algo_message = (
+            box_message = (
                 f"node boxes: {bs['rows']} rows, stage {bs['stage']}, {bs['active']} active "
                 f"({bs['activated']} pinned, {bs['released']} released)"
             )
+            algo_message = f"{algo_message}; {box_message}" if algo_message else box_message
         convergence_status = "converged" if success else "not_converged"
         solve_status = wls_res.solve_status
     # Solver-independent objective: the plain WLS objective of the base
@@ -590,6 +613,71 @@ def _solve_network(
     network_pu = add_merged_branch_shunts(network_pu_from_tables(nodes, kept), branches, ids)
     supernodes = build_supernodes(network_pu, branches, ids)
     return network_pu, without_branch_measurements(measurements, ids), supernodes
+
+
+def _leave_low_voltage_root(
+    first: WLSResult,
+    solve: Callable[[np.ndarray], WLSResult],
+    *,
+    e_init: np.ndarray,
+    layout: StateLayout,
+    network_pu: NetworkPU,
+    implausible_v_ratio: float,
+    data_objective: Callable[[np.ndarray, np.ndarray], float],
+) -> tuple[WLSResult, str]:
+    """Solve again when the first WLS solve ended on the low-voltage root.
+
+    The power-flow equations of a node have a normal and a low-voltage root,
+    and Gauss-Newton stays on the one its start is close to. The next solves
+    start with the low nodes, and those dragged down with them (below
+    :data:`LIFT_BELOW_V_RATIO`), lifted to the voltage of their neighbours:
+    first in the initial guess, when it had such nodes itself (a warm start from
+    a collapsed state), then in the first solution. The first of them that
+    converged to a plausible state whose data objective is not worse replaces
+    the solution. Where the measurements do support a low voltage, the first
+    solution stays and is reported as implausible.
+
+    Returns:
+        The solution to use and a note for the message (``""`` — the first one).
+    """
+    delta, v = unpack(first.x, layout)
+    low = low_voltage_nodes(v, implausible_v_ratio)
+    if not low.size:
+        return first, ""
+    below = max(implausible_v_ratio, LIFT_BELOW_V_RATIO)
+    was = data_objective(v, delta)
+    iterations = first.iterations
+    for e in (e_init, first.x):
+        delta_e, v_e = unpack(e, layout)
+        if e is e_init and np.all(v_e >= below):
+            continue  # nothing to lift: it would repeat the first solve
+        v_start, delta_start = lifted_voltages(v_e, delta_e, network_pu, below)
+        again = solve(pack(delta_start, v_start, layout))
+        iterations += again.iterations
+        delta_2, v_2 = unpack(again.x, layout)
+        if (
+            not again.success
+            or not np.all(np.isfinite(v_2))
+            or low_voltage_nodes(v_2, implausible_v_ratio).size
+        ):
+            continue
+        now = data_objective(v_2, delta_2)
+        # A non-finite objective of the first solution loses to any finite one.
+        if np.isfinite(was) and not now <= was * (1.0 + 1e-3) + 1e-6:
+            logger.info(
+                "wls: a plausible solution fits the data worse than the low-voltage one "
+                "(objective %.6g against %.6g) and is not used",
+                now,
+                was,
+            )
+            continue
+        note = (
+            f"left the low-voltage root at {low.size} node(s) "
+            f"{network_pu.bus_ids[low][:5].tolist()} by another solve"
+        )
+        logger.info("wls: %s (objective %.6g → %.6g)", note, was, now)
+        return replace(again, iterations=iterations), note
+    return first, ""
 
 
 def _wls_objective(
