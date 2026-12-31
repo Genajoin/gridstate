@@ -59,16 +59,15 @@ jobs:
           name: coverage-report
           path: coverage.json
 
-  test-cholmod:
-    name: Test (CHOLMOD, Python 3.12)
+  test-numba:
+    name: Test (numba, Python 3.12)
     runs-on: ubuntu-latest
     # The `test` matrix installs only `.[test]`, so the KKT solver falls back
     # to scipy there (and the Gram matrix is built with scipy, no numba). This
-    # job installs the `fast` (cvxopt) and `numba` extras and runs the whole
-    # suite, including the golden regression, on the CHOLMOD path that
-    # kkt_solver="auto" selects in production installs, with the numba
-    # fixed-pattern Gram assembly; the KKT and golden tests then run once more
-    # with the numba path switched off (CHOLMOD with the scipy Gram matrix).
+    # job installs the `numba` extra and runs the whole suite, including the
+    # golden regression, on the sparse Cholesky path that kkt_solver="auto"
+    # selects in production installs; the KKT and golden tests then run once
+    # more with the numba kernels switched off (scipy).
     steps:
       - uses: actions/checkout@v4
         with:
@@ -76,20 +75,20 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install -e ".[test,fast,numba]"
-      - name: Require the CHOLMOD backend and the numba Gram kernel
+      - run: pip install -e ".[test,numba]"
+      - name: Require the Cholesky backend and the numba Gram kernel
         run: |
-          python -c "from gridstate.algorithms.kkt_solver import resolve_backend; b = resolve_backend('auto'); print('kkt backend:', b); assert b == 'cholmod', b"
+          python -c "from gridstate.algorithms.kkt_solver import resolve_backend; b = resolve_backend('auto'); print('kkt backend:', b); assert b == 'cholesky', b"
           python -c "from gridstate.algorithms.kkt_solver import numba_gram_available; assert numba_gram_available(), 'numba Gram kernel unavailable or disagrees with scipy'"
-      - name: Run tests (no cvxopt-related skips allowed)
+      - name: Run tests (no numba-related skips allowed)
         shell: bash  # explicit shell = -eo pipefail, so a pytest failure is not masked by tee
         run: |
           pytest tests/ -rs | tee pytest.log
-          if grep -iE "^SKIPPED.*cvxopt" pytest.log; then
-            echo "::error::cvxopt-dependent tests were skipped on the CHOLMOD job"
+          if grep -iE "^SKIPPED.*numba" pytest.log; then
+            echo "::error::numba-dependent tests were skipped on the numba job"
             exit 1
           fi
-      - name: Run KKT and golden tests with the numba Gram path off
+      - name: Run KKT and golden tests with the numba kernels off
         env:
           GRIDSTATE_NUMBA: "0"
         run: pytest tests/test_kkt_solver.py tests/test_gram_numba.py tests/test_golden.py -q
@@ -121,7 +120,7 @@ jobs:
   build:
     name: Build (sdist + wheel)
     runs-on: ubuntu-latest
-    needs: [lint, typecheck, test, test-cholmod]
+    needs: [lint, typecheck, test, test-numba]
     steps:
       - uses: actions/checkout@v4
         with:

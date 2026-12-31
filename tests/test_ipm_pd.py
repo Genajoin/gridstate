@@ -28,7 +28,7 @@ def _linear(A: np.ndarray, z: np.ndarray):
     return residual_fn, jacobian_fn
 
 
-BACKENDS = ["scipy"] + (["cholmod"] if resolve_backend("auto") == "cholmod" else [])
+BACKENDS = ["scipy"] + (["cholesky"] if resolve_backend("auto") == "cholesky" else [])
 
 
 @pytest.mark.parametrize("backend", BACKENDS)

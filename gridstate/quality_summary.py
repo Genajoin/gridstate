@@ -16,10 +16,9 @@ After ``estimate()`` converges it collects:
 Exactly one pass over ``H``/``R⁻¹`` is used: ``Ω = R − H G⁻¹ Hᵀ`` is
 computed by selected inversion of the sparse Cholesky factor, the rows with a
 small ``Ω_ii / σ²_i`` recomputed by solves (default,
-``rn_method="selected_inversion"``; needs numba), or with sparse CHOLMOD and
-sparse right-hand sides for every row (``rn_method="solve"``, also the
-fallback without numba; no cvxopt — dense Cholesky + block triangular
-substitution). Dense algebra on large models (tens of thousands of
+``rn_method="selected_inversion"``; needs numba), or by a solve with
+the same factor for every row (``rn_method="solve"``; without numba — dense
+Cholesky + block triangular substitution). Dense algebra on large models (tens of thousands of
 measurements) dominated the whole state estimation time. The ``r_N``
 computation lives in
 :mod:`gridstate.algebra.normalized_residuals`, shared with the bad-data test

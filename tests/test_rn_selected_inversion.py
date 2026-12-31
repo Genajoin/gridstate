@@ -10,6 +10,7 @@ from scipy.sparse import csc_matrix, csr_matrix
 from scipy.sparse import random as sparse_random
 
 import gridstate.algebra.normalized_residuals as nr
+from gridstate.algebra import sparse_cholesky
 from gridstate.api import estimate, populate_quality_summary
 from gridstate.contract import run as run_se
 from gridstate.contract.serialize import load_se_input_npz
@@ -36,15 +37,10 @@ def _dense_hgh(H: csr_matrix, sigma2: np.ndarray) -> np.ndarray:
     return np.einsum("ij,ji->i", Hd, np.linalg.solve(G, Hd.T))
 
 
-def _factor_sources() -> list:
-    sources = [pytest.param(nr.superlu_factor, id="superlu")]
-    try:
-        import cvxopt  # noqa: F401
-    except ImportError:
-        sources.append(pytest.param(None, id="cholmod", marks=pytest.mark.skip("no cvxopt")))
-    else:
-        sources.append(pytest.param(nr.cholmod_factor, id="cholmod"))
-    return sources
+def _factor_of(G: csc_matrix) -> nr.CholeskyFactor:
+    factor = nr.cholesky_factor(G, sparse_cholesky.python_kernels())
+    assert factor is not None
+    return factor
 
 
 @pytest.fixture
@@ -52,7 +48,7 @@ def python_kernels(monkeypatch: pytest.MonkeyPatch) -> nr.SelinvKernels:
     """Route the selected inversion through the plain Python kernels (no numba needed)."""
     kernels = nr.python_selinv_kernels()
     monkeypatch.setattr(nr, "_load_selinv_kernels", lambda: kernels)
-    monkeypatch.setattr(nr, "_numba_switched_off", lambda: False)
+    monkeypatch.setattr(nr, "_cholesky_kernels", sparse_cholesky.python_kernels)
     return kernels
 
 
@@ -61,13 +57,11 @@ def python_kernels(monkeypatch: pytest.MonkeyPatch) -> nr.SelinvKernels:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("factor_of", _factor_sources())
 @pytest.mark.parametrize("seed", [0, 1, 2])
-def test_selected_inverse_matches_dense_inverse(factor_of, seed: int) -> None:
+def test_selected_inverse_matches_dense_inverse(seed: int) -> None:
     H, sigma2 = _random_case(seed)
     G = nr._gain(H, sigma2)
-    factor = factor_of(G)
-    assert factor is not None
+    factor = _factor_of(G)
     z = np.empty_like(factor.lval)
     kernels = nr.python_selinv_kernels()
     assert kernels.selinv_lower(factor.n, factor.colptr, factor.rowind, factor.lval, z) == 0
@@ -82,12 +76,11 @@ def test_selected_inverse_matches_dense_inverse(factor_of, seed: int) -> None:
     np.testing.assert_allclose(z, ref, rtol=0, atol=1e-10 * np.abs(Ginv).max())
 
 
-@pytest.mark.parametrize("factor_of", _factor_sources())
 @pytest.mark.parametrize("seed", [0, 1])
-def test_hgh_diag_selinv_matches_dense(factor_of, seed: int) -> None:
+def test_hgh_diag_selinv_matches_dense(seed: int) -> None:
     H, sigma2 = _random_case(seed)
     rows = np.sort(np.random.default_rng(seed).choice(H.shape[0], 120, replace=False))
-    factor = factor_of(nr._gain(H, sigma2))
+    factor = _factor_of(nr._gain(H, sigma2))
     got = nr._selinv_hgh(factor, H, rows, nr.python_selinv_kernels())
     assert got is not None
     ref = _dense_hgh(H, sigma2)
@@ -95,10 +88,10 @@ def test_hgh_diag_selinv_matches_dense(factor_of, seed: int) -> None:
     assert np.isnan(np.delete(got, rows)).all()
 
 
-def test_superlu_factor_reproduces_gain() -> None:
+def test_factor_reproduces_gain() -> None:
     H, sigma2 = _random_case(3)
     G = nr._gain(H, sigma2)
-    f = nr.superlu_factor(G)
+    f = _factor_of(G)
     L = csc_matrix((f.lval, f.rowind, f.colptr), shape=G.shape)
     perm = np.argsort(f.perm_inv)
     np.testing.assert_allclose((L @ L.T).toarray(), G.toarray()[np.ix_(perm, perm)], atol=1e-12)
@@ -114,18 +107,6 @@ def test_unclosed_pattern_is_detected() -> None:
     z = np.empty_like(lval)
     k = nr.python_selinv_kernels()
     assert k.selinv_lower(3, colptr, rowind, lval, z) == 1  # column 0 failed
-
-
-def test_checked_factor_rejects_malformed_columns() -> None:
-    perm = np.arange(2, dtype=np.int64)
-    good = nr._checked_factor(
-        np.array([0, 2, 3]), np.array([0, 1, 1]), np.array([1.0, 0.5, 1.0]), perm
-    )
-    assert good is not None
-    # diagonal not first
-    assert nr._checked_factor(np.array([0, 2, 3]), np.array([1, 0, 1]), np.ones(3), perm) is None
-    # empty column
-    assert nr._checked_factor(np.array([0, 2, 2]), np.array([0, 1]), np.ones(2), perm) is None
 
 
 def test_rows_outside_the_factor_pattern_fall_back_to_solves(python_kernels) -> None:
@@ -147,7 +128,7 @@ def test_rows_outside_the_factor_pattern_fall_back_to_solves(python_kernels) -> 
     G = nr._gain(H, sigma2)
     assert G[0, 1] == 0.0 and G.nnz == 3
     rows = np.arange(5)
-    raw = nr._selinv_hgh(nr.superlu_factor(G), H, rows, python_kernels)
+    raw = nr._selinv_hgh(_factor_of(G), H, rows, python_kernels)
     assert raw is not None
     assert np.isnan(raw[[0, 1]]).all() and np.isfinite(raw[2:]).all()
     got = nr.hgh_diag_selinv(H, sigma2, rows)
@@ -209,7 +190,7 @@ def test_default_method_uses_solve_with_numba_off(monkeypatch: pytest.MonkeyPatc
 
 def test_missing_kernels_use_solve(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(nr, "_load_selinv_kernels", lambda: None)
-    monkeypatch.setattr(nr, "_numba_switched_off", lambda: False)
+    monkeypatch.setattr(nr, "_cholesky_kernels", sparse_cholesky.python_kernels)
     H, sigma2 = _random_case(6)
     r = np.random.default_rng(6).normal(size=H.shape[0])
     a = nr.normalized_residuals(r, H, sigma2, method="solve")
@@ -231,8 +212,8 @@ def test_numba_kernels_compile_and_agree() -> None:
     H, sigma2 = _random_case(7)
     rows = np.arange(H.shape[0])
     G = nr._gain(H, sigma2)
-    fast = nr._selinv_hgh(nr.superlu_factor(G), H, rows, kernels)
-    slow = nr._selinv_hgh(nr.superlu_factor(G), H, rows, nr.python_selinv_kernels())
+    fast = nr._selinv_hgh(_factor_of(G), H, rows, kernels)
+    slow = nr._selinv_hgh(_factor_of(G), H, rows, nr.python_selinv_kernels())
     assert fast is not None and slow is not None
     np.testing.assert_allclose(fast, slow, rtol=1e-13)
 
@@ -479,11 +460,7 @@ def _reference_hgh(H: csr_matrix, sigma2: np.ndarray) -> np.ndarray:
 def _plain_selinv_hgh(H: csr_matrix, sigma2: np.ndarray, kernels: nr.SelinvKernels) -> np.ndarray:
     """Selected inversion without refinement, on the factor the hybrid uses."""
     G = nr._gain(H, sigma2)
-    try:
-        factor = nr.cholmod_factor(G)
-    except ImportError:
-        factor = nr.superlu_factor(G)
-    assert factor is not None
+    factor = _factor_of(G)
     hgh = nr._selinv_hgh(factor, H, np.arange(H.shape[0]), kernels)
     assert hgh is not None and np.isfinite(hgh).all()
     return hgh

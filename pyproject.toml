@@ -42,10 +42,10 @@ dependencies = [
 [project.optional-dependencies]
 numba = ["numba>=0.57"]
 
-# Fast KKT solver: CHOLMOD (SuiteSparse) via cvxopt — symbolic factorization
-# reuse across Newton iterations, x8-11 on large models. Without it the
-# solver falls back to scipy.spsolve (kkt_solver="auto").
-fast = ["cvxopt>=1.3"]
+# The fast path of large models needs numba only: the sparse Cholesky
+# factorization of the Newton systems is the package's own. Kept as an alias of
+# `numba` for installs that ask for it (it used to add cvxopt).
+fast = ["numba>=0.57"]
 
 # Regenerating the test fixtures from the standard IEEE cases
 # (tools/gen_ieee_fixtures.py). pandapower is needed ONLY for fixture generation;
@@ -124,7 +124,7 @@ strict_equality = true
 # no stubs; pandapower (fixture generation only) and PyInstaller (build hook) are
 # likewise untyped. Suppress import-untyped for these — our own code stays typed.
 [[tool.mypy.overrides]]
-module = ["numba.*", "scipy.*", "pandapower.*", "PyInstaller.*", "cvxopt.*"]
+module = ["numba.*", "scipy.*", "pandapower.*", "PyInstaller.*"]
 ignore_missing_imports = true
 
 [tool.ruff]
