@@ -30,6 +30,7 @@ jobs:
           pytest tests/ -W default::DeprecationWarning -W default::PendingDeprecationWarning
           -W default::FutureWarning | tee pytest.log
       - name: No deprecated calls in our code
+        shell: bash  # explicit shell = -eo pipefail: without it the test sees the status of sort, always 0
         run: |
           if grep -E "(gridstate|tests)/[^:]*\.py:[0-9]+: (Pending)?(Deprecation|Future)Warning" pytest.log | sort -u; then
             echo "::error::deprecated calls in our code"
